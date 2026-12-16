@@ -53,3 +53,38 @@ def test_hardlink(tmp_path):
     assert hardlink(src, dst) == "link"
     assert hardlink(src, dst) == "exists"
     assert dst.read_bytes() == b"x"
+
+
+from core import (apply_form_values, migrate_legacy, normalize_resource,
+resource_key)
+
+
+def test_migrate_legacy_rules():
+    subs = {35: {"title": "现在就出发", "year": "2023", "season": 4,
+    "tmdb_id": 231620}}
+    res = migrate_legacy([35], '{"35": {"include": ["花絮", "纯享"], "exclude": []}}', subs)
+    assert res[0]["key"] == "sub35" and res[0]["season"] == 4
+    assert res[0]["include"] == ["花絮", "纯享"] and res[0]["exclude"] == []
+
+
+def test_migrate_legacy_empty_means_all():
+    subs = {1: {"title": "A"}, 2: {"title": "B"}}
+    assert len(migrate_legacy([], None, subs)) == 2
+
+
+def test_normalize_defaults():
+    r = normalize_resource({"title": "某综艺", "tmdb_id": "123", "season": "2"})
+    assert r["key"] == "tmdb123" and r["season"] == 2
+    assert "加更" in r["include"] and r["enabled"] is True
+    assert resource_key(title="某 综艺") == "custom_某_综艺"
+
+
+def test_apply_form_values():
+    res = [normalize_resource({"sub_id": 35, "title": "现在就出发"}),
+    normalize_resource({"tmdb_id": 9, "title": "B"})]
+    config = {"res_sub35_include": ["花絮", "纯享", "花絮"],
+    "res_sub35_season": "5", "res_sub35_enabled": False,
+    "res_tmdb9_delete": True}
+    out = apply_form_values(res, config)
+    assert len(out) == 1 and out[0]["include"] == ["花絮", "纯享"]
+    assert out[0]["season"] == 5 and out[0]["enabled"] is False

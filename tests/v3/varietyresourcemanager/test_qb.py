@@ -59,7 +59,7 @@ def test_add_torrent_bytes_no_tag():
     fake = FakeQb()
     client = QbClient("http://qb:8080", transport=fake)  # 免登录
     assert client.add_torrent(content=TORRENT, save_path="/dl") == HASH
-    add = fake.calls[-1]
+    add = [c for c in fake.calls if c[1].endswith("/torrents/add")][0]
     assert b"multipart/form-data" in add[2]["Content-Type"].encode()
     assert TORRENT in add[3]
     assert b"tags" not in add[3]

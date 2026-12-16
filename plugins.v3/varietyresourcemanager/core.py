@@ -4,9 +4,14 @@
 """
 from __future__ import annotations
 
+import errno
+import hashlib
+import ipaddress
 import os
 import re
 import shutil
+import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
@@ -40,27 +45,64 @@ class ExtraInfo:
     """从种子标题+副标题解析出的衍生内容信息。"""
     season: Optional[int] = None        # 第X季
     period: Optional[int] = None        # 第NN期
+    part: Optional[str] = None          # 上/下（第X期上/下）
     extra_type: Optional[str] = None    # 加更/还有加更/花絮/...
     types_found: list[str] = field(default_factory=list)
+    collection: bool = False            # 合集/多类型打包，须逐文件拆分
 
 
 _SEASON_RE = re.compile(r"第\s*([0-9一二三四五六七八九十]+)\s*季")
-_PERIOD_RE = re.compile(r"第\s*0*([0-9]+)\s*期")
+_PERIOD_RE = re.compile(r"第\s*0*([0-9]+)\s*期\s*(上|下)?")
 _SXX_RE = re.compile(r"[Ss](\d{1,2})[Ee]\d{1,3}")
+# 「含还有加更+加更+花絮特辑」式打包标注：单种子含多类型内容
+_BUNDLE_RE = re.compile(r"含[^】\]]*(?:\+|＋|、|/)")
+
+
+def _type_occurrences(text: str) -> list[tuple[int, int, str]]:
+    """文本中各衍生类型词的出现位置 (start, end, canonical)。
+
+    长词优先占用区间，避免「还有加更」里的「加更」重复计数。
+    """
+    occupied: list[tuple[int, int]] = []
+    found: list[tuple[int, int, str]] = []
+    for canonical, words in EXTRA_TYPES:
+        for word in words:
+            start = 0
+            while True:
+                idx = text.find(word, start)
+                if idx < 0:
+                    break
+                end = idx + len(word)
+                if not any(idx < e and s < end for s, e in occupied):
+                    occupied.append((idx, end))
+                    found.append((idx, end, canonical))
+                start = idx + 1
+    return sorted(found)
 
 
 def parse_extra(title: str, description: str = "") -> ExtraInfo:
-    """副标题优先（衍生词与期号通常在副标题），标题兜底。"""
+    """副标题优先（衍生词与期号通常在副标题），标题兜底。
+
+    主类型按与期号的邻近度判定（H7）：「第7期加更【含花絮】」主类型是
+    加更而非花絮；无期号时取最长类型词。合集标注（多期号或
+    「含A+B」打包）置 collection，整理时逐文件拆分、拆不开进待确认。
+    """
     info = ExtraInfo()
+    period_span: Optional[tuple[int, int]] = None
+    period_text = ""
+    periods: set[tuple[int, Optional[str]]] = set()
     for text in (description or "", title or ""):
         if info.season is None:
             m = _SEASON_RE.search(text)
             if m:
                 info.season = _num(m.group(1))
-        if info.period is None:
-            m = _PERIOD_RE.search(text)
-            if m:
+        for m in _PERIOD_RE.finditer(text):
+            periods.add((int(m.group(1)), m.group(2)))
+            if info.period is None:
                 info.period = int(m.group(1))
+                info.part = m.group(2)
+                period_span = m.span()
+                period_text = text
     if info.season is None:
         m = _SXX_RE.search(title or "")
         if m:
@@ -69,8 +111,24 @@ def parse_extra(title: str, description: str = "") -> ExtraInfo:
     for canonical, words in EXTRA_TYPES:
         if any(w in haystack for w in words):
             info.types_found.append(canonical)
-    # 还有加更 与 加更 同时出现时，types_found 保留两者；主类型取最长匹配
-    info.extra_type = info.types_found[0] if info.types_found else None
+    # 主类型：优先与期号同文本内距离最近的类型词
+    if period_span is not None:
+        occurrences = _type_occurrences(period_text)
+        if occurrences:
+            def _distance(occ: tuple[int, int, str]) -> int:
+                if occ[1] <= period_span[0]:
+                    return period_span[0] - occ[1]
+                if occ[0] >= period_span[1]:
+                    return occ[0] - period_span[1]
+                return 0
+            info.extra_type = min(occurrences, key=_distance)[2]
+    if info.extra_type is None:
+        info.extra_type = info.types_found[0] if info.types_found else None
+    # 合集判定：多期号，或打包标注含多个类型
+    distinct_types = {c for _, _, c in _type_occurrences(description or "")}
+    if len(periods) > 1 or (_BUNDLE_RE.search(description or "")
+                            and len(distinct_types) > 1):
+        info.collection = True
     return info
 
 
@@ -91,63 +149,127 @@ class TmdbEpisode:
     air_date: str = ""
 
 
+def _type_exact_in_name(extra_type: str, name: str) -> bool:
+    """类型词在集名中精确出现（M1）：「花絮」不命中「花絮特辑」集，
+    「加更」不命中「还有加更」集——被更长类型词覆盖的出现不算。"""
+    for start, end, canonical in _type_occurrences(name):
+        if canonical == extra_type:
+            return True
+    return False
+
+
 def _episode_matches(ep: TmdbEpisode, info: ExtraInfo) -> bool:
-    """TMDB S0 集名形如「第4季 第7期加更」：季+期+类型三者对齐。"""
+    """TMDB S0 集名形如「第4季 第7期加更」：季+期+上/下+类型四者对齐。
+
+    M1 收紧：无期号不自动匹配；集名无季标记时仅当资源季为
+    未知/第1季才认（否则可能是往季同名集，进待确认）；类型须精确。
+    """
+    if info.period is None or not info.extra_type:
+        return False
     name = ep.name or ""
-    if info.period is not None:
-        m = _PERIOD_RE.search(name)
-        if not m or int(m.group(1)) != info.period:
+    m = _PERIOD_RE.search(name)
+    if not m or int(m.group(1)) != info.period:
+        return False
+    if (m.group(2) or None) != (info.part or None):
+        return False
+    season_m = _SEASON_RE.search(name)
+    if season_m:
+        if info.season is not None and _num(season_m.group(1)) != info.season:
             return False
-    if info.season is not None:
-        m = _SEASON_RE.search(name)
-        if m and _num(m.group(1)) != info.season:
-            return False
-    if info.extra_type:
-        # 还有加更 不能匹配到普通加更集，反之亦然
-        if info.extra_type == "还有加更":
-            return "还有加更" in name
-        if info.extra_type == "加更":
-            return "加更" in name and "还有加更" not in name
-        return info.extra_type in name
-    return True
+    elif info.season not in (None, 1):
+        return False
+    return _type_exact_in_name(info.extra_type, name)
 
 
 def match_tmdb_special(episodes: Iterable[TmdbEpisode],
                        info: ExtraInfo) -> Optional[TmdbEpisode]:
-    """在 TMDB Season 0 列表中找唯一匹配；多义返回 None（进待确认）。"""
+    """在 TMDB Season 0 列表中找唯一匹配；多义/无期号返回 None（进待确认）。"""
     hits = [ep for ep in episodes if _episode_matches(ep, info)]
     return hits[0] if len(hits) == 1 else None
 
 
-_ILLEGAL = re.compile(r'[\\/:*?"<>|]')
+_ILLEGAL = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
 def safe_name(name: str) -> str:
-    return _ILLEGAL.sub(" ", name).strip()
+    """清洗路径片段（M8）：非法字符、..、首尾点/空格、超长名。"""
+    cleaned = _ILLEGAL.sub(" ", str(name or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", " ")
+    cleaned = cleaned.strip(" .")[:180].strip(" .")
+    return cleaned or "unknown"
+
+
+def clean_year(year) -> str:
+    """年份只留 4 位数字（M8，防手动添加 year=../../x 穿越）。"""
+    m = re.search(r"(19|20)\d{2}", str(year or ""))
+    return m.group(0) if m else ""
+
+
+_SEASON_FMT_OK = re.compile(r"^[^/\\{}]*(\{season\}[^/\\{}]*)?$")
+
+
+def safe_season_dir(season_dir_fmt: str, season: int) -> str:
+    """季目录格式白名单（M8）：只允许 {season} 占位、无路径分隔/穿越。"""
+    fmt = (season_dir_fmt or "").strip()
+    if not fmt or ".." in fmt or not _SEASON_FMT_OK.match(fmt):
+        fmt = "Season {season}"
+    return safe_name(fmt.format(season=season))
 
 
 def build_target_path(library_root: str, show: str, year: str,
                       season: int, episode: int, ep_title: str, ext: str,
                       season_dir_fmt: str = "Season {season}") -> Path:
     """<库>/<剧名> (<年>)/Season 0/<剧名> - S00E189 - <TMDB标题>.mkv"""
+    year = clean_year(year)
     show_dir = f"{safe_name(show)} ({year})" if year else safe_name(show)
-    season_dir = season_dir_fmt.format(season=season)
+    season_dir = safe_season_dir(season_dir_fmt, season)
+    ext = ext if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", ext or "") else ""
     fname = (f"{safe_name(show)} - S{season:02d}E{episode:02d} - "
              f"{safe_name(ep_title)}{ext}")
     return Path(library_root) / show_dir / season_dir / fname
 
 
+def is_within(path: Path, root: Path) -> bool:
+    """path 解析后是否在 root 之内（M8，防 qB 文件名 ../ 穿越）。"""
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
 def hardlink(src: Path, dst: Path) -> str:
-    """硬链接；跨文件系统/子卷（EXDEV）回退复制。返回 link/copy/exists。"""
+    """硬链接；仅 EXDEV 回退原子复制（H2/M7）。返回 link/copy/exists。
+
+    目标已存在时校验同 inode 或同大小才算 exists，否则抛错（错文件/
+    半成品不冒充已入库）；复制先写临时名再 rename，中途失败不留残文件。
+    """
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        return "exists"
+    if dst.exists() or dst.is_symlink():
+        try:
+            if dst.is_file() and src.is_file() and (
+                    os.path.samefile(src, dst)
+                    or dst.stat().st_size == src.stat().st_size):
+                return "exists"
+        except OSError:
+            pass
+        raise FileExistsError(f"目标已存在且内容不一致：{dst}")
     try:
         os.link(src, dst)
         return "link"
-    except OSError:
-        shutil.copy2(src, dst)
-        return "copy"
+    except OSError as err:
+        if err.errno != errno.EXDEV:
+            raise
+    tmp = dst.with_name(dst.name + f".tmp{os.getpid()}")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return "copy"
 
 
 VIDEO_EXTS = {".mkv", ".mp4", ".ts", ".avi", ".mov", ".wmv", ".flv",
@@ -161,3 +283,373 @@ def find_video_files(root: Path) -> list[Path]:
         return []
     return sorted(p for p in root.rglob("*")
                   if p.is_file() and p.suffix.lower() in VIDEO_EXTS)
+
+
+# ---------- 纳入管理的资源（结构化配置，替代旧 rules JSON） ----------
+DEFAULT_INCLUDE = ["加更", "还有加更", "花絮", "预告"]
+DEFAULT_EXCLUDE = ["纯享", "Pure"]
+KEYWORD_PRESETS = ["加更", "还有加更", "花絮", "花絮特辑", "预告",
+                   "先导片", "纯享", "抢鲜", "特辑", "Plus", "Pure"]
+
+
+def resource_key(sub_id=None, tmdb_id=None, title: str = "") -> str:
+    if sub_id:
+        return f"sub{sub_id}"
+    if tmdb_id:
+        return f"tmdb{tmdb_id}"
+    return "custom_" + re.sub(r"\W+", "_", title or "unknown")
+
+
+def _str_list(value) -> list[str]:
+    if isinstance(value, str):
+        parts = re.split(r"[,，、\s]+", value)
+    elif isinstance(value, (list, tuple)):
+        parts = [str(v) for v in value]
+    else:
+        parts = []
+    seen, out = set(), []
+    for p in parts:
+        p = p.strip()
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def normalize_resource(raw: dict) -> dict:
+    """统一资源结构；缺省 include/exclude 用默认关键字。"""
+    sub_id = raw.get("sub_id") or None
+    tmdb_id = raw.get("tmdb_id") or None
+    try:
+        sub_id = int(sub_id) if sub_id else None
+    except (TypeError, ValueError):
+        sub_id = None
+    try:
+        tmdb_id = int(tmdb_id) if tmdb_id else None
+    except (TypeError, ValueError):
+        tmdb_id = None
+    try:
+        season = int(raw.get("season") if raw.get("season") is not None else 1)
+    except (TypeError, ValueError):
+        season = 1
+    include = _str_list(raw.get("include"))
+    exclude = _str_list(raw.get("exclude"))
+    enabled_raw = raw.get("enabled", True)
+    enabled = enabled_raw not in (False, 0, "false", "False", "0", "no", "")
+    return {
+        "key": raw.get("key") or resource_key(sub_id, tmdb_id,
+                                              raw.get("title") or ""),
+        "source": "sub" if sub_id else "custom",
+        "sub_id": sub_id,
+        "tmdb_id": tmdb_id,
+        "title": str(raw.get("title") or ""),
+        "year": clean_year(raw.get("year")),
+        "season": max(0, season),
+        "keyword": str(raw.get("keyword") or ""),
+        # M2：include 显式清空（空=全收）须保留，仅缺省时用默认
+        "include": include if "include" in raw else list(DEFAULT_INCLUDE),
+        "exclude": exclude if "exclude" in raw else list(DEFAULT_EXCLUDE),
+        "enabled": enabled,
+        "sites": raw.get("sites") or None,
+        "downloader": str(raw.get("downloader") or ""),
+        "download_dir": str(raw.get("download_dir") or ""),
+        "library_dir": str(raw.get("library_dir") or ""),
+    }
+
+
+def migrate_legacy(managed_subs, rules_text, subs_by_id: dict) -> list[dict]:
+    """旧配置（managed_subs + rules JSON）→ 结构化资源列表。
+
+    managed_subs 为空时旧语义是「全部订阅」，迁移时展开为全部，
+    之后以显式勾选为准。
+    """
+    import json as _json
+    try:
+        rules = _json.loads(rules_text or "{}")
+    except (ValueError, TypeError):
+        rules = {}
+    ids = []
+    for x in managed_subs or []:  # M3：非数字防御，不拖垮 init
+        try:
+            ids.append(int(x))
+        except (TypeError, ValueError):
+            continue
+    ids = ids or list(subs_by_id)
+    resources = []
+    for sub_id in ids:
+        sub = subs_by_id.get(sub_id) or {}
+        r = rules.get(str(sub_id)) or {}
+        resources.append(normalize_resource({
+            "sub_id": sub_id,
+            "tmdb_id": sub.get("tmdb_id"),
+            "title": sub.get("title") or f"订阅{sub_id}",
+            "year": sub.get("year") or "",
+            "season": sub.get("season") or 1,
+            "keyword": r.get("keyword") or sub.get("keyword") or "",
+            "include": r.get("include") if "include" in r else DEFAULT_INCLUDE,
+            "exclude": r.get("exclude") if "exclude" in r else DEFAULT_EXCLUDE,
+            "sites": sub.get("sites"),
+            "downloader": sub.get("downloader") or "",
+        }))
+    return resources
+
+
+def apply_form_values(resources: list[dict], config: dict) -> list[dict]:
+    """把配置表单的 res_<key>_* 字段回写到资源列表（删除开关生效）。"""
+    out = []
+    for res in resources:
+        key = res["key"]
+        prefix = f"res_{key}_"
+        if not any(k.startswith(prefix) for k in config):
+            out.append(res)
+            continue
+        if config.get(prefix + "delete"):
+            continue
+        updated = dict(res)
+        for field in ("enabled", "season", "keyword",
+                      "download_dir", "library_dir"):
+            if prefix + field in config:
+                updated[field] = config[prefix + field]
+        for field in ("include", "exclude"):
+            if prefix + field in config:
+                updated[field] = _str_list(config[prefix + field])
+        out.append(normalize_resource(updated))
+    return out
+
+
+# ---------- 文件统计 / 订阅活动（v1.3.0 可视化） ----------
+STATUS_LABELS = {
+    "organized": "已入库",
+    "downloading": "下载中",
+    "pending": "待确认",
+    "pending_downloaded": "待确认（已下载）",
+    "matched": "已匹配",
+    "matched_manual": "已映射待入库",
+    "download_failed": "下载失败",
+    "torrent_missing": "种子已删除",
+    "exists": "已存在跳过",
+}
+
+EVENT_LABELS = {
+    "search": "搜索匹配",
+    "download_added": "提交下载",
+    "download_completed": "下载完成",
+    "linked": "硬链接入库",
+    "pending": "待确认",
+    "exists": "已存在跳过",
+    "error": "错误",
+    "run": "运行一轮",
+}
+
+EVENT_CAP = 500
+
+
+def status_label(record: dict) -> str:
+    """记录状态中文标签；下载中带进度百分比。"""
+    status = record.get("status") or ""
+    label = STATUS_LABELS.get(status, status or "未知")
+    if status == "downloading" and record.get("progress") is not None:
+        try:
+            label = f"下载中 {float(record['progress']) * 100:.0f}%"
+        except (TypeError, ValueError):
+            pass
+    return label
+
+
+def s0_target_total(episodes: Iterable[TmdbEpisode], include: Iterable[str],
+                    exclude: Iterable[str], season: Optional[int]) -> int:
+    """TMDB S0 中符合关键字规则（且属默认季）的集数 = 应入库总数。
+
+    集名形如「第4季 第7期加更」；无季标记的集名不按季过滤。
+    """
+    total = 0
+    for ep in episodes:
+        name = ep.name or ""
+        if season:
+            m = _SEASON_RE.search(name)
+            if m and _num(m.group(1)) != season:
+                continue
+        if match_include_exclude(name, include, exclude):
+            total += 1
+    return total
+
+
+def resource_stats(resource: dict, records: Iterable[dict],
+                   s0_total: Optional[int] = None) -> dict:
+    """单资源文件统计：发现/已下载/已入库/下载中/待确认/失败 + 进度分母。"""
+    mine = [r for r in records if r.get("sub_id") == resource.get("key")]
+    organized = sum(1 for r in mine if r.get("status") == "organized")
+    downloading = sum(1 for r in mine if r.get("status") == "downloading")
+    pending = sum(1 for r in mine if str(r.get("status") or "").startswith("pending"))
+    failed = sum(1 for r in mine if r.get("status") in
+                 ("download_failed", "torrent_missing"))
+    # 已下载 = 已入库 + 已下完待确认/待入库（progress>=1 或 pending_downloaded）
+    downloaded = organized + sum(
+        1 for r in mine if r.get("status") == "pending_downloaded"
+        or (r.get("status") == "matched_manual" and r.get("hash")))
+    discovered_eps = {r["s0_episode"] for r in mine if r.get("s0_episode")}
+    # M10：s0_total=0 是已知为零，与未知（None）区分；进度钳制 100
+    total = s0_total if s0_total is not None else max(len(discovered_eps),
+                                                      organized)
+    return {
+        "key": resource.get("key"), "title": resource.get("title"),
+        "discovered": len(mine), "downloaded": downloaded,
+        "organized": organized, "downloading": downloading,
+        "pending": pending, "failed": failed, "total": total,
+        "s0_total_known": s0_total is not None,
+        "download_pct": min(100, round(downloaded * 100 / total)) if total else 0,
+        "organized_pct": min(100, round(organized * 100 / total)) if total else 0,
+    }
+
+
+def make_event(event_type: str, resource: Optional[dict] = None,
+               title: str = "", detail: str = "",
+               stats: Optional[dict] = None, ts: Optional[int] = None) -> dict:
+    import time as _time
+    return {
+        "ts": int(ts if ts is not None else _time.time()),
+        "type": event_type,
+        "type_label": EVENT_LABELS.get(event_type, event_type),
+        "resource_key": (resource or {}).get("key") or "",
+        "resource_title": (resource or {}).get("title") or "",
+        "title": title, "detail": detail, "stats": stats or {},
+    }
+
+
+def append_events(events: list, new_events: Iterable[dict],
+                  cap: int = EVENT_CAP) -> list:
+    """追加事件并截断到最近 cap 条（按时间升序存储）。"""
+    merged = list(events or []) + list(new_events or [])
+    merged.sort(key=lambda e: e.get("ts", 0))
+    return merged[-cap:]
+
+
+def group_events_by_date(events: Iterable[dict]) -> list[dict]:
+    """活动时间线：按本地日期分组（新→旧），组内新→旧。"""
+    import datetime as _dt
+    groups: dict[str, list] = {}
+    for ev in sorted(events or [], key=lambda e: e.get("ts", 0), reverse=True):
+        day = _dt.datetime.fromtimestamp(ev.get("ts", 0)).strftime("%Y-%m-%d")
+        groups.setdefault(day, []).append(ev)
+    today = _dt.date.today().isoformat()
+    yesterday = (_dt.date.today() - _dt.timedelta(days=1)).isoformat()
+    out = []
+    for day in sorted(groups, reverse=True):
+        label = day + (" · 今天" if day == today else
+                       " · 昨天" if day == yesterday else "")
+        out.append({"date": day, "label": label, "events": groups[day]})
+    return out
+
+
+def why_none(stats: dict) -> str:
+    """搜索一轮无下载时的原因说明（对齐 MP 订阅活动的「为什么没有下载」）。"""
+    if stats.get("downloaded_new"):
+        return ""
+    if not stats.get("candidates"):
+        return "本轮搜索没有返回任何候选资源，站点可能暂无该关键字资源；下轮继续。"
+    if not stats.get("related"):
+        return (f"候选 {stats['candidates']} 项，但没有与本资源相关的"
+                "（标题/副标题不含剧名或搜索词）。")
+    if not stats.get("matched"):
+        return (f"相关 {stats['related']} 项，但不符合关键字规则"
+                "（包含/排除关键字过滤后为 0）。")
+    if stats.get("exists") and not stats.get("pending_new"):
+        return f"符合条件 {stats['matched']} 项均已入库或已记录，无需重复下载。"
+    if stats.get("failed"):
+        return f"符合条件 {stats['matched']} 项，提交下载失败 {stats['failed']} 项，见错误事件。"
+    return "本轮没有新的可下载资源；已记录的资源不会重复提交。"
+
+
+# ---------- 审计修复辅助（v1.4.0） ----------
+RETRYABLE_STATUSES = {"download_failed", "torrent_missing", "exists"}
+MAX_RETRIES = 5
+
+
+def retry_backoff_seconds(retry_count: int) -> int:
+    """失败重试退避：1h 起翻倍，上限 24h（H1）。"""
+    return min(3600 * (2 ** max(0, retry_count - 1)), 86400)
+
+
+def should_retry(record: dict, now: Optional[int] = None) -> bool:
+    """失败类状态可重试（H1）：计数未超上限且退避已过。
+
+    exists 仅当未入库同集时才有意义，由调用方结合入库状态判断；
+    pending/matched_manual 无 hash 的记录也允许重新搜索下载（H8）。
+    """
+    status = record.get("status") or ""
+    if status in ("pending", "matched_manual") and not record.get("hash"):
+        return True
+    if status not in RETRYABLE_STATUSES:
+        return False
+    count = int(record.get("retry_count") or 0)
+    if count >= MAX_RETRIES:
+        return False
+    last = int(record.get("last_attempt") or 0)
+    return (now or int(time.time())) - last >= retry_backoff_seconds(count)
+
+
+def dedupe_key(site_name: str, title: str, size, enclosure: str = "",
+               info_hash: str = "") -> str:
+    """去重键（H1）：优先 infohash，其次 enclosure 的不可逆摘要
+    （enclosure 可能含 passkey，只存 sha256 摘要不落原文），
+    最后才退回 site|title|size。"""
+    if info_hash:
+        return f"hash:{info_hash.lower()}"
+    if enclosure:
+        digest = hashlib.sha256(enclosure.encode()).hexdigest()[:32]
+        return f"{site_name or ''}|enc:{digest}"
+    return f"{site_name or ''}|{title or ''}|{size or ''}"
+
+
+_RESOLUTION_SCORE = [(r"2160p|4k|x2160", 4), (r"1080p|x1080", 3),
+                     (r"720p", 2), (r"480p", 1)]
+
+
+def candidate_score(seeders, size, title: str) -> tuple:
+    """同集多候选择优（M9）：做种数 > 分辨率 > 体积。"""
+    text = (title or "").lower()
+    resolution = 0
+    for pattern, score in _RESOLUTION_SCORE:
+        if re.search(pattern, text):
+            resolution = score
+            break
+    try:
+        seeders = int(seeders or 0)
+    except (TypeError, ValueError):
+        seeders = 0
+    try:
+        size = int(size or 0)
+    except (TypeError, ValueError):
+        size = 0
+    return (seeders, resolution, size)
+
+
+def check_torrent_url(url: str, site_domain: str = "") -> bool:
+    """种子文件拉取 URL 校验（H6 SSRF/cookie 外泄面）。
+
+    仅 http/https；拒绝内网/回环/链路本地 IP 与 localhost；
+    已知站点域名时 host 须同后缀。
+    """
+    try:
+        parsed = urllib.parse.urlparse(url or "")
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    if host == "localhost" or host.endswith(".local"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            return False
+    except ValueError:
+        pass  # 域名形式，继续后缀校验
+    domain = (site_domain or "").strip().lower()
+    if domain:
+        domain = urllib.parse.urlparse(
+            domain if "://" in domain else f"//{domain}").hostname or domain
+        if host != domain and not host.endswith("." + domain):
+            return False
+    return True
