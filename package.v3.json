@@ -752,5 +752,19 @@
     "history": {
       "v1.0.0": "首次发布：WPUSH V3 消息通知插件，成功判定以接口 JSON code===0 为准。"
     }
+  },
+  "VarietyResourceManager": {
+    "name": "综艺资源管理器",
+    "description": "接管综艺加更/花絮/预告等衍生内容：按副标题关键字搜索下载，按 TMDB Season 0 集号硬链接入库。",
+    "labels": "综艺,订阅,整理",
+    "version": "1.1.0",
+    "icon": "Moviepilot_A.png",
+    "author": "liuziyi16",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.0": "首次发布：衍生内容搜索、TMDB S0 匹配、硬链接入库、待确认手动映射。",
+      "v1.1.0": "下载改直连 qBittorrent Web API（绕开 MP 下载链/历史）：配置页选下载器、标签/分类开关，按 hash 轮询完成。"
+    }
   }
 }
