@@ -145,3 +145,17 @@ chips、目录与待确认清单）；订阅活动分类页签带计数，按日
   覆盖（兼容旧配置），新配置无需填写。
 - 解析容错：Helper 不可用时回退 `ServiceConfigHelper.get_mediaserver_configs()`，
   字段兼容 host/url/base_url 与 apikey/api_key/token。
+
+## v1.6.0 按钮与联动修复
+- 查 MP 前端 FormRender/PageRender 源码定位三处问题：按钮标签放
+  `props.text` 会被渲染器生成的空默认插槽盖掉（只剩空框），
+  对象型 `onclick {method, params}` 被渲染器直接丢弃（点击无反应），
+  数据页 PageRender 不做 `props.model` 绑定（VTabs/VWindow 不联动）。
+- 配置页按钮改节点 `text` 标签 + 字符串 `onclick` 函数改 model：
+  「检测目录」「添加」正常显示，点击给待保存反馈，保存时执行；
+  资源列表 × 按钮恢复，点击即时隐藏该项，保存后真正移除。
+- 查看数据页改折叠面板：点资源展开文件统计与集列表，点集展开
+  下载/入库详情（折叠面板内部维护展开状态，数据页可靠交互）。
+- 新增联动回归测试：表单 VTabs/VWindow model/value 配对、所有
+  model 字段有默认值、按钮 schema 完整、× 存在、数据页无
+  model 联动残留。

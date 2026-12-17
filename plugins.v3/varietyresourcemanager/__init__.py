@@ -50,6 +50,9 @@ def _cleaned_config(config: dict, resources: list) -> dict:
     cleaned = {k: v for k, v in config.items()
                if not (k.startswith("res_") and k.endswith(
                    ("_managed", "_delete", "_remove")))}
+    for key in ("_dl_check_pending", "_add_sub_pending",
+                "_add_tmdb_pending"):
+        cleaned.pop(key, None)
     for key in ("add_keyword", "add_title", "add_tmdb_id", "add_year",
                 "add_sub_id", "add_tmdb_query"):
         if cleaned.get(key):
@@ -64,7 +67,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.5"
+    plugin_version = "1.6.0"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -1497,22 +1500,30 @@ class VarietyResourceManager(_PluginBase):
                 field("VTextField", "download_dir", "插件下载目录", md=9,
                       hint="必须在 MP 监控整理目录之外，避免被整理管线误刮削",
                       **{"persistent-hint": True}),
-                # 检测按钮：onclick 调插件 API /check_path，
-                # params 用 {{ }} 表达式取当前输入值（MP 配置页
-                # 支持表达式与 onxxx 事件）；若渲染器不支持，
-                # 保存时 init 也会校验并在下方显示结果兜底
+                # v1.6.0 按钮写法（查 MP 前端 FormRender 源码确认）：
+                # ① 标签必须放节点 text，props.text 会被渲染器生成的
+                #    空默认插槽盖掉，按钮只剩空框；
+                # ② onclick 只认字符串函数，对象型 {method,params}
+                #    被渲染器直接丢弃，点击毫无反应。故按钮只改
+                #    model 标记给即时反馈，真正动作保存时执行
+                #    （检测结果保存后在下方刷新显示）。
                 {"component": "VCol", "props": {"cols": 12, "md": 3},
-                 "content": [{"component": "VBtn", "props": {
-                     "color": "primary", "variant": "tonal",
-                     "block": True, "text": "检测目录",
-                     "onclick": {"method": "check_path",
-                                 "params": {
-                                     "path": "{{ download_dir }}"}}}}]},
+                 "content": [{"component": "VBtn",
+                              "text": "检测目录",
+                              "props": {
+                                  "color": "primary", "variant": "tonal",
+                                  "block": True, "height": 56,
+                                  "prepend-icon": "mdi-folder-check-outline",
+                                  "onclick":
+                                      "function(e) { "
+                                      "model._dl_check_pending = true; }"}}]},
             ]},
             {"component": "VAlert", "props": {
                 "type": ("success" if _dl_check["ok"] else "warning"),
                 "variant": "tonal", "class": "mb-3",
-                "text": "下载目录检测：" + _dl_check["message"]}},
+                "text": "{{ _dl_check_pending ? "
+                        "'已记录检测请求：保存后此处刷新为新目录的检测结果' "
+                        ": '下载目录检测：" + _dl_check["message"] + "' }}"}},
             {"component": "VRow", "content": [
                 field("VTextField", "second_link_dir", "第二硬链接目录",
                       hint="可选，如 115 上传监控目录，留空不链",
@@ -1581,13 +1592,14 @@ class VarietyResourceManager(_PluginBase):
                                  "no-data-text": "订阅已全部纳入管理"}),
                         {"component": "VCol",
                          "props": {"cols": 6, "md": 2},
-                         "content": [{"component": "VBtn", "props": {
-                             "color": "primary", "variant": "tonal",
-                             "block": True, "text": "添加",
-                             "onclick": {
-                                 "method": "resources/add",
-                                 "params": {
-                                     "sub_id": "{{ add_sub_id }}"}}}}]},
+                         "content": [{"component": "VBtn",
+                                      "text": "添加",
+                                      "props": {
+                                          "color": "primary",
+                                          "variant": "flat",
+                                          "block": True, "height": 56,
+                                          "prepend-icon": "mdi-plus",
+                                          "onclick": "function(e) { if (model.add_sub_id) model._add_sub_pending = true; }"}}]},
                         field("VCombobox", "add_tmdb_query",
                               "TMDB 搜索添加", md=4, items=[],
                               clearable=True,
@@ -1596,20 +1608,28 @@ class VarietyResourceManager(_PluginBase):
                                  "prepend-inner-icon": "mdi-magnify"}),
                         {"component": "VCol",
                          "props": {"cols": 6, "md": 2},
-                         "content": [{"component": "VBtn", "props": {
-                             "color": "primary", "variant": "tonal",
-                             "block": True, "text": "添加",
-                             "onclick": {
-                                 "method": "resources/add",
-                                 "params": {
-                                     "query": "{{ add_tmdb_query }}"}}}}]},
+                         "content": [{"component": "VBtn",
+                                      "text": "添加",
+                                      "props": {
+                                          "color": "primary",
+                                          "variant": "flat",
+                                          "block": True, "height": 56,
+                                          "prepend-icon": "mdi-plus",
+                                          "onclick": "function(e) { if (model.add_tmdb_query) model._add_tmdb_pending = true; }"}}]},
                     ]},
                     {"component": "div",
                      "props": {"class": "text-caption "
                                         "text-medium-emphasis mt-1"},
                      "content": [span(
-                         "点「添加」即加入下方资源列表（保存或重开"
-                         "配置页刷新列表）；不点添加直接保存也会添加。")]},
+                         "选好后点「添加」，再点右下角保存即加入下方"
+                         "资源列表；不点添加直接保存也会添加。")]},
+                    {"component": "VAlert", "props": {
+                        "type": "info", "variant": "tonal",
+                        "class": "mt-2", "density": "compact",
+                        "show": "{{ !!(_add_sub_pending || "
+                                "_add_tmdb_pending) }}",
+                        "text": "已标记待添加：点右下角「保存」后加入"
+                                "下方资源列表。"}},
                     {"component": "div", "props": {"class": "mt-2"},
                      "content": [chip(
                          f"管理中 {len(self._resources)} 个资源",
@@ -1624,7 +1644,8 @@ class VarietyResourceManager(_PluginBase):
                         "搜索添加，保存后出现在下方列表。"}})
         else:
             left_tabs, right_items = [], []
-            for res in self._resources:
+            _keys = [r["key"] for r in self._resources]
+            for _idx, res in enumerate(self._resources):
                 key = res["key"]
                 prefix = f"res_{key}_"
                 defaults[prefix + "enabled"] = res["enabled"]
@@ -1641,9 +1662,12 @@ class VarietyResourceManager(_PluginBase):
                 # 左侧只放剧名+季，右侧 × 按钮移除（v1.5.3，
                 # 不再用开关）；名字 flex-grow-1 + text-truncate，
                 # × 固定小尺寸不挡名字。不展示规则关键字
+                _next = (_keys[_idx + 1] if _idx + 1 < len(_keys)
+                         else _keys[0] if _keys else "")
                 left_tabs.append({
                     "component": "VTab",
-                    "props": {"value": key, "class": "text-left"},
+                    "props": {"value": key, "class": "text-left",
+                              "show": "{{ !res_" + key + "_remove }}"},
                     "content": [{"component": "div",
                                  "props": {"class": "d-flex align-center "
                                                     "w-100 py-1"},
@@ -1653,16 +1677,21 @@ class VarietyResourceManager(_PluginBase):
                                             "text-left"},
                          "text": f"{'●' if res['enabled'] else '○'} "
                                  f"{res['title']} S{res['season']:02d}"},
-                        {"component": "VBtn", "props": {
-                            "icon": "mdi-close", "size": "x-small",
-                            "variant": "text", "color": "error",
-                            "class": "flex-shrink-0 ms-2",
-                            "onclick": {
-                                "method": "resources/delete",
-                                "params": {"key": key},
-                                "confirm_text":
-                                    f"确定将 {res['title']} "
-                                    "移出管理吗？"}}},
+                        # × 标签同样放节点 text（icon prop 会被空
+                        # 默认插槽盖掉导致按钮不可见）；点击即时
+                        # 隐藏该项并切到下一资源，保存后真正移除
+                        {"component": "VBtn", "text": "×",
+                         "props": {
+                             "size": "small", "variant": "text",
+                             "color": "error", "min-width": 32,
+                             "class": "flex-shrink-0 ms-2",
+                             "title": f"将 {res['title']} 移出管理"
+                                      "（保存后生效）",
+                             "onclick":
+                                 "function(e) { e.stopPropagation(); "
+                                 f"model.res_{key}_remove = true; "
+                                 f"model._selected_resource = '{_next}'; "
+                                 "}"}},
                     ]}]})
                 title = res["title"] + (
                     f" ({res['year']})" if res["year"] else "")
@@ -1673,7 +1702,9 @@ class VarietyResourceManager(_PluginBase):
                 if res["tmdb_id"]:
                     header.append(chip(f"TMDB {res['tmdb_id']}"))
                 right_items.append({
-                    "component": "VWindowItem", "props": {"value": key},
+                    "component": "VWindowItem",
+                    "props": {"value": key,
+                              "show": "{{ !res_" + key + "_remove }}"},
                     "content": [{"component": "VCard",
                                  "props": {"variant": "outlined"},
                                  "content": [
@@ -1781,15 +1812,22 @@ class VarietyResourceManager(_PluginBase):
                              if r["source"] == "sub"],
             "add_keyword": "", "add_title": "", "add_tmdb_id": "",
             "add_year": "", "add_season": 1,
-            "add_sub_id": None, "add_tmdb_query": ""})
+            "add_sub_id": None, "add_tmdb_query": "",
+            "scrape_after_organize": True, "emby_server": "",
+            "_dl_check_pending": False, "_add_sub_pending": False,
+            "_add_tmdb_pending": False})
         return form, defaults
 
     def get_page(self) -> list[dict]:
         """详情页：文件统计（v1.5.3 去掉订阅活动页签）。
 
-        v1.5.0 与配置页「资源管理」同一套视觉：顶部总览条 +
-        左资源列表（纵向 VTabs）/ 右详情（VWindow）共用 model 联动，
-        卡片 + chips + 进度条，手机端左右栏上下堆叠。
+        顶部总览条 + 资源折叠面板（点资源展开统计与集列表，
+        点集展开下载/入库详情）。
+        v1.6.0：查 MP 前端 PageRender 源码确认，数据页渲染器
+        不做 props.model 绑定（原样透传 props），VTabs/VWindow
+        共用 model 在数据页根本不联动——点击左列表右栏不动。
+        折叠面板是无受控状态组件，展开/收起由组件内部维护，
+        在 PageRender 下可靠交互，故数据页改用它。
         """
         records = list((self.get_data("records") or {}).values())
         pending = self.get_data("pending") or []
@@ -1856,35 +1894,6 @@ class VarietyResourceManager(_PluginBase):
                         {"component": "VProgressLinear",
                          "props": {"model-value": pct, "color": color,
                                    "height": 8, "rounded": True}}]}
-
-        def left_panel(title, model, items):
-            """左栏资源列表：状态点 + 剧名 + 摘要，点击联动右栏。"""
-            tabs = []
-            for it in items:
-                tabs.append({
-                    "component": "VTab",
-                    "props": {"value": it["key"], "class": "text-left"},
-                    "content": [div([
-                        div([span(it["dot"] + " "),
-                             span(it["title"])],
-                            "text-subtitle-2"),
-                    ] + ([div([span(it["sub"])],
-                              "text-caption text-medium-emphasis")]
-                         if it.get("sub") else []),
-                        "text-left py-1")]})
-            return {"component": "VCol", "props": {"cols": 12, "md": 4},
-                    "content": [card([span(title)], [
-                        {"component": "VTabs",
-                         "props": {"model": model,
-                                   "direction": "vertical",
-                                   "color": "primary"},
-                         "content": tabs}], cls="")]}
-
-        def right_panel(model, items):
-            return {"component": "VCol", "props": {"cols": 12, "md": 8},
-                    "content": [{"component": "VWindow",
-                                 "props": {"model": model},
-                                 "content": items}]}
 
         def res_title(res):
             return res["title"] + (f" ({res['year']})"
@@ -1975,7 +1984,7 @@ class VarietyResourceManager(_PluginBase):
                 "尚未纳入管理资源：到配置页「资源管理」用订阅下拉"
                 "或 TMDB 搜索添加。", "warning")]
         else:
-            left_items, right_items = [], []
+            res_panels = []
             for res in self._resources:
                 mine = [r for r in records
                         if r.get("sub_id") == res["key"]]
@@ -1987,11 +1996,7 @@ class VarietyResourceManager(_PluginBase):
                 stats = resource_stats(
                     res, records,
                     len(rows) if episodes else totals.get(res["key"]))
-                left_items.append({
-                    "key": res["key"],
-                    "dot": "●" if res["enabled"] else "○",
-                    "title": f"{res['title']} S{res['season']:02d}",
-                    "sub": ""})
+                res_dot = "●" if res["enabled"] else "○"
                 body = [
                     {"component": "VRow", "content": [
                         tile("应获取", stats["total"], md=2),
@@ -2027,23 +2032,18 @@ class VarietyResourceManager(_PluginBase):
                              if not r.get("s0_episode")
                              or int(r["s0_episode"]) not in shown_eps]
                 if rows:
-                    ep_model = f"_files_ep_{res['key']}"
-                    ep_tabs, ep_panels = [], []
+                    ep_panels = []
                     for row in rows[:200]:
                         ep = row["episode_number"]
                         missing = row["status"] == "missing"
                         label = ("未获取" if missing else
                                  status_label(row["records"][0]))
-                        ep_tabs.append({
-                            "component": "VTab",
-                            "props": {"value": ep, "class": "text-left"},
-                            "content": [div([
-                                div([span(f"S00E{ep:02d} · {label}")],
-                                    "text-subtitle-2"),
-                                div([span(row["name"] or "")],
-                                    "text-caption "
-                                    "text-medium-emphasis"),
-                            ], "text-left py-1")]})
+                        ep_title = [div([
+                            div([span(f"S00E{ep:02d} · {label}")],
+                                "text-subtitle-2"),
+                            div([span(row["name"] or "")],
+                                "text-caption text-medium-emphasis"),
+                        ], "text-left py-1")]
                         detail = [
                             div([chip(f"S00E{ep:02d}", "primary"),
                                  chip(label, None if missing else
@@ -2082,27 +2082,20 @@ class VarietyResourceManager(_PluginBase):
                             for r in row["records"]:
                                 detail.extend(record_detail(r))
                         ep_panels.append({
-                            "component": "VWindowItem",
+                            "component": "VExpansionPanel",
                             "props": {"value": ep},
-                            "content": [card(None, detail, cls="")]})
+                            "content": [
+                                {"component": "VExpansionPanelTitle",
+                                 "content": ep_title},
+                                {"component": "VExpansionPanelText",
+                                 "content": detail}]})
                     panel.append(card(
                         [span(f"集列表（{len(rows)} 集，"
-                              "按关键字规则从 TMDB Season 0 过滤）")],
-                        [{"component": "VRow", "content": [
-                            {"component": "VCol",
-                             "props": {"cols": 12, "md": 5},
-                             "content": [{"component": "VTabs",
-                                          "props": {
-                                              "model": ep_model,
-                                              "direction": "vertical",
-                                              "color": "primary"},
-                                          "content": ep_tabs}]},
-                            {"component": "VCol",
-                             "props": {"cols": 12, "md": 7},
-                             "content": [{"component": "VWindow",
-                                          "props": {"model": ep_model},
-                                          "content": ep_panels}]},
-                        ]}], cls=""))
+                              "按关键字规则从 TMDB Season 0 过滤，"
+                              "点集展开详情）")],
+                        [{"component": "VExpansionPanels",
+                          "props": {"variant": "accordion"},
+                          "content": ep_panels}], cls=""))
                     if len(rows) > 200:
                         panel.append(alert(
                             f"集列表仅展示前 200 集，共 {len(rows)} 集。"))
@@ -2132,13 +2125,28 @@ class VarietyResourceManager(_PluginBase):
                             "可用 API /pending/map 手动映射。")],
                             "text-caption text-medium-emphasis mt-2")],
                         cls=""))
-                right_items.append({
-                    "component": "VWindowItem",
-                    "props": {"value": res["key"]}, "content": panel})
-            files_tab = [{"component": "VRow", "content": [
-                left_panel(f"资源列表（{len(self._resources)}）",
-                           "_files_resource", left_items),
-                right_panel("_files_resource", right_items)]}]
+                res_panels.append({
+                    "component": "VExpansionPanel",
+                    "props": {"value": res["key"]},
+                    "content": [
+                        {"component": "VExpansionPanelTitle",
+                         "content": [div(
+                             [span(f"{res_dot} {res['title']} "
+                                   f"S{res['season']:02d}　"),
+                              chip(f"已入库 {stats['organized']}"
+                                   f"/{stats['total']}", "success")]
+                             + ([chip(f"下载中 {stats['downloading']}",
+                                      "info")]
+                                if stats["downloading"] else []))]},
+                        {"component": "VExpansionPanelText",
+                         "content": panel}]})
+            files_tab = [
+                div([span(f"资源列表（{len(self._resources)}），"
+                          "点资源展开文件统计与集列表")],
+                    "text-subtitle-2 mb-2"),
+                {"component": "VExpansionPanels",
+                 "props": {"variant": "accordion"},
+                 "content": res_panels}]
 
         return [overview,
                 card([span("文件统计")], files_tab, cls="")]
