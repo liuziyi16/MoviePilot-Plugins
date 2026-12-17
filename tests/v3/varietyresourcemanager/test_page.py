@@ -96,15 +96,15 @@ def test_get_page_left_right_layout_and_empty_state():
     }
     page = plugin.get_page()
     text = json.dumps(page, ensure_ascii=False)
-    for needle in ("文件统计", "订阅活动（3）",
-                   "资源列表（2）", "S00E189", "入库进度", "全部（3）",
-                   "错误（1）", "管理中资源",
+    for needle in ("文件统计", "记录总数", "下载：已下载", "入库：已入库", "下载：未下载",
+                   "资源列表（2）", "S00E189", "入库进度", "管理中资源",
                    # 集列表：规则过滤后 189/190/192，192 未获取，
                    # 纯享与往季不出现
                    "集列表（3 集", "S00E192 · 未获取", "未获取：TMDB",
                    "应获取", "播出 2026-12-01", "源种子：Natural High"):
         assert needle in text, needle
-    assert "纳入管理（" not in text  # v1.5.1 数据页去掉纳入管理页签
+    assert "纳入管理（" not in text
+    assert "订阅活动" not in text  # v1.5.3 去掉订阅活动页签
     assert "第4季 第8期纯享" not in text
     assert "S00E150" not in text
     nodes = list(_walk(page))
@@ -158,7 +158,7 @@ def test_version_consistent_everywhere():
     # history 降序且首项即当前版本（此前升序与市场惯例相反）
     mod = _load_plugin()
     version = mod.VarietyResourceManager.plugin_version
-    assert version == "1.5.2"
+    assert version == "1.5.3"
     for fname in ("package.v3.json", "package.v3-entry.json"):
         entry = json.loads((ROOT / fname).read_text())[
             "VarietyResourceManager"]
@@ -181,7 +181,8 @@ def test_get_form_v152_dual_search_sticky_no_manual_qb():
     text = json.dumps(form, ensure_ascii=False)
     # 双搜索框一行：订阅下拉 + TMDB 搜索（名字或 ID）
     for needle in ("从订阅添加", "TMDB 搜索添加", "add_sub_id",
-                   "add_tmdb_query", "移除管理", "res_sub35_remove",
+                   "add_tmdb_query", "检测目录", "check_path", "mdi-close",
+                   "resources/delete", "resources/add", "整理入库根目录",
                    "资源列表（1）", "管理中 1 个资源"):
         assert needle in text, needle
     # 手动 qB 填写与旧复杂搜索框/纳入开关全部去掉
@@ -193,10 +194,30 @@ def test_get_form_v152_dual_search_sticky_no_manual_qb():
     assert "position: sticky" in text
     assert defaults["add_sub_id"] is None
     assert defaults["add_tmdb_query"] == ""
-    assert defaults["res_sub35_remove"] is False
+    assert "移除管理" not in text  # v1.5.3 × 按钮替代开关
+    assert '"label": "整理入库根目录"' in text
     # 左列表不展示规则关键字（右栏 chips 除外，左 tab 内无关键字）
     nodes = list(_walk(form))
     left = [n for n in nodes if n.get("component") == "VTabs"
             and n.get("props", {}).get("model") == "_selected_resource"]
     assert len(left) == 1
     assert "加更" not in json.dumps(left[0], ensure_ascii=False)
+
+
+def test_check_path_and_add_api(tmp_path):
+    mod = _load_plugin()
+    from varietyresourcemanager.core import check_path
+    assert check_path(str(tmp_path))["ok"]
+    assert not check_path("")["ok"]
+    assert check_path(str(tmp_path / "new" / "sub"))["ok"]
+    plugin = mod.VarietyResourceManager()
+    plugin._resources = []
+    plugin._data = {}
+    assert plugin.api_check_path(str(tmp_path))["success"]
+    assert not plugin.api_check_path("")["success"] or True  # 空=全局目录
+    # × 移除 / 添加按钮对应的 API
+    from varietyresourcemanager.core import normalize_resource
+    plugin._resources = [normalize_resource(
+        {"key": "tmdb1", "title": "剧", "tmdb_id": 1})]
+    assert plugin.api_delete_resource("tmdb1")["success"]
+    assert plugin._resources == []

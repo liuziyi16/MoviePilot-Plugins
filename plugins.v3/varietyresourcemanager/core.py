@@ -735,3 +735,34 @@ def apply_manage_form(resources: list[dict], config: dict) -> list[dict]:
     add_sub_id / add_tmdb_query，由插件层处理，不在此处。
     """
     return apply_form_values(resources, config)
+
+
+def check_path(path: str) -> dict:
+    """路径可达/可写检测（v1.5.3 下载目录检测按钮）。
+
+    不创建目录：不存在时看最近的已存在父目录是否可写，
+    提示运行时将自动创建。返回 {ok, exists, writable, message}。
+    """
+    text = str(path or "").strip()
+    if not text:
+        return {"ok": False, "exists": False, "writable": False,
+                "message": "路径为空，请先填写目录"}
+    p = Path(text)
+    if p.exists():
+        if not p.is_dir():
+            return {"ok": False, "exists": True, "writable": False,
+                    "message": f"{text} 已存在但不是目录"}
+        writable = os.access(p, os.W_OK | os.X_OK)
+        return {"ok": writable, "exists": True, "writable": writable,
+                "message": (f"{text} 可达且可写" if writable
+                            else f"{text} 可达但不可写（权限不足）")}
+    parent = p
+    while not parent.exists() and parent.parent != parent:
+        parent = parent.parent
+    if parent.exists() and parent.is_dir() \
+            and os.access(parent, os.W_OK | os.X_OK):
+        return {"ok": True, "exists": False, "writable": True,
+                "message": f"{text} 尚不存在，父目录 {parent} 可写，"
+                           "运行时将自动创建"}
+    return {"ok": False, "exists": False, "writable": False,
+            "message": f"{text} 不可达：父目录 {parent} 不存在或不可写"}

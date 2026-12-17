@@ -25,8 +25,8 @@ from app.sdk.logging import logger
 from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    VIDEO_EXTS, ExtraInfo, TmdbEpisode, append_events,
                    apply_form_values, build_target_path, candidate_score,
-                   check_torrent_url, clean_year, dedupe_key,
-                   group_events_by_date, hardlink, is_within, make_event,
+                   check_path, check_torrent_url, clean_year, dedupe_key,
+                   hardlink, is_within, make_event,
                    match_include_exclude, match_tmdb_special, migrate_legacy,
                    normalize_resource, parse_extra, resource_key,
                    apply_manage_form, sync_managed_form,
@@ -63,7 +63,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.2"
+    plugin_version = "1.5.3"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -154,7 +154,12 @@ class VarietyResourceManager(_PluginBase):
                 self.run_once()
 
     def get_state(self) -> bool:
-        return bool(self._enabled and self._download_dir and self._library_dir)
+        # v1.5.3 入库根目录下沉到每资源：任一启用资源有入库目录
+        # （或旧全局目录兼容）即可运行
+        has_library = bool(self._library_dir) or any(
+            r.get("library_dir") for r in self._resources
+            if r.get("enabled", True))
+        return bool(self._enabled and self._download_dir and has_library)
 
     def stop_service(self) -> None:
         pass
@@ -232,6 +237,13 @@ class VarietyResourceManager(_PluginBase):
                 apply_form_values(resources, config)
         # 订阅下拉/TMDB 搜索添加（保存时触发，添加后清空字段）
         added = self._maybe_add_resource(config, resources, subs)
+        # v1.5.3：旧全局整理入库根目录一次性迁移到每资源
+        # （只填空缺，迁移标记防用户清空后又被回填）
+        if self._library_dir and not self.get_data("library_dir_migrated"):
+            for r in resources:
+                if not r.get("library_dir"):
+                    r["library_dir"] = self._library_dir
+            self.save_data("library_dir_migrated", True)
         self._resources = resources
         self.save_data("managed_resources", resources)
         cleaned = _cleaned_config(config, resources)
@@ -1024,7 +1036,8 @@ class VarietyResourceManager(_PluginBase):
                 unresolved.append(name)
                 continue
             dst = build_target_path(
-                record.get("library_dir") or self._library_dir,
+                record.get("library_dir")
+                or (res or {}).get("library_dir") or self._library_dir,
                 record["show"], record["year"], 0,
                 episode.episode_number, episode.name,
                 src.suffix, self._season_dir_fmt)
@@ -1113,6 +1126,9 @@ class VarietyResourceManager(_PluginBase):
             {"path": "/stats", "endpoint": self.api_stats,
              "methods": ["GET"], "auth": "bear",
              "summary": "文件统计（每资源下载/入库进度）"},
+            {"path": "/check_path", "endpoint": self.api_check_path,
+             "methods": ["POST"], "auth": "bear",
+             "summary": "检测目录可达/可写（下载目录检测按钮）"},
             {"path": "/events", "endpoint": self.api_events,
              "methods": ["GET"], "auth": "bear",
              "summary": "订阅活动事件（可按 type/resource 过滤）"},
@@ -1173,21 +1189,36 @@ class VarietyResourceManager(_PluginBase):
         return {"success": True, "message": "",
                 "data": self._search_media(keyword)}
 
+    def api_check_path(self, path: str = "") -> dict:
+        result = check_path(path or self._download_dir)
+        return {"success": result["ok"], "message": result["message"],
+                "data": result}
+
     def api_add_resource(self, keyword: str = "", title: str = "",
                          tmdb_id: int = 0, year: str = "",
-                         season: int = 1) -> dict:
+                         season: int = 1, sub_id: int = 0,
+                         query: str = "") -> dict:
+        """「添加」按钮入口：sub_id=订阅添加，query=TMDB 名字/ID。"""
         config = {"add_keyword": keyword, "add_title": title,
                   "add_tmdb_id": str(tmdb_id or ""), "add_year": year,
-                  "add_season": season}
+                  "add_season": season,
+                  "add_sub_id": sub_id or None,
+                  "add_tmdb_query": query}
         resources = list(self._resources)
+        subs, _ok = self._subs_by_id()
         before_keys = {r["key"] for r in resources}
-        if not self._maybe_add_resource(config, resources):
+        if not self._maybe_add_resource(config, resources, subs):
             return {"success": False, "message": "未找到或参数不足", "data": None}
         self._resources = resources
         self.save_data("managed_resources", resources)
         added = [r for r in resources if r["key"] not in before_keys]
-        return {"success": True, "message": "已添加",
-                "data": added[0] if added else None}
+        if not added:
+            return {"success": False,
+                    "message": "已在管理中或未找到该资源", "data": None}
+        return {"success": True,
+                "message": f"已添加 {added[0]['title']} 到资源列表"
+                           "（保存或重开配置页刷新列表）",
+                "data": added[0]}
 
     def api_update_resource(self, key: str, enabled: Optional[bool] = None,
                             season: Optional[int] = None,
@@ -1249,6 +1280,7 @@ class VarietyResourceManager(_PluginBase):
                           "value": s.id} for s in self._tv_subscribes()]
         except Exception:  # noqa: BLE001
             sub_items = []
+        _dl_check = check_path(self._download_dir)
         downloader_items = [{"title": f"{name}（MP 配置）", "value": name}
                             for name in self._mp_qb_configs()]
         # v1.5.2：不再提供手动 qB 连接填写，只用 MP 下载器下拉
@@ -1283,13 +1315,25 @@ class VarietyResourceManager(_PluginBase):
                       **{"persistent-hint": True}),
             ]},
             {"component": "VRow", "content": [
-                field("VTextField", "download_dir", "插件下载目录",
+                field("VTextField", "download_dir", "插件下载目录", md=9,
                       hint="必须在 MP 监控整理目录之外，避免被整理管线误刮削",
                       **{"persistent-hint": True}),
-                field("VTextField", "library_dir", "整理入库根目录",
-                      hint="如 /video/mpv2links/tv/综艺",
-                      **{"persistent-hint": True}),
+                # 检测按钮：onclick 调插件 API /check_path，
+                # params 用 {{ }} 表达式取当前输入值（MP 配置页
+                # 支持表达式与 onxxx 事件）；若渲染器不支持，
+                # 保存时 init 也会校验并在下方显示结果兜底
+                {"component": "VCol", "props": {"cols": 12, "md": 3},
+                 "content": [{"component": "VBtn", "props": {
+                     "color": "primary", "variant": "tonal",
+                     "block": True, "text": "检测目录",
+                     "onclick": {"method": "check_path",
+                                 "params": {
+                                     "path": "{{ download_dir }}"}}}}]},
             ]},
+            {"component": "VAlert", "props": {
+                "type": ("success" if _dl_check["ok"] else "warning"),
+                "variant": "tonal", "class": "mb-3",
+                "text": "下载目录检测：" + _dl_check["message"]}},
             {"component": "VRow", "content": [
                 field("VTextField", "second_link_dir", "第二硬链接目录",
                       hint="可选，如 115 上传监控目录，留空不链",
@@ -1350,21 +1394,43 @@ class VarietyResourceManager(_PluginBase):
                 {"component": "VCardText", "content": [
                     {"component": "VRow", "content": [
                         field("VAutocomplete", "add_sub_id",
-                              "从订阅添加", md=6, items=sub_add_items,
+                              "从订阅添加", md=4, items=sub_add_items,
                               clearable=True,
-                              hint="下拉选已订阅资源，保存后加入"
-                                   "下方资源列表",
+                              hint="下拉选已订阅资源，点右侧添加",
                               **{"persistent-hint": True,
                                  "prepend-inner-icon": "mdi-magnify",
                                  "no-data-text": "订阅已全部纳入管理"}),
+                        {"component": "VCol",
+                         "props": {"cols": 6, "md": 2},
+                         "content": [{"component": "VBtn", "props": {
+                             "color": "primary", "variant": "tonal",
+                             "block": True, "text": "添加",
+                             "onclick": {
+                                 "method": "resources/add",
+                                 "params": {
+                                     "sub_id": "{{ add_sub_id }}"}}}}]},
                         field("VCombobox", "add_tmdb_query",
-                              "TMDB 搜索添加", md=6, items=[],
+                              "TMDB 搜索添加", md=4, items=[],
                               clearable=True,
-                              hint="输入剧名或 TMDB ID，保存后搜索"
-                                   "添加并加入下方资源列表",
+                              hint="输入剧名或 TMDB ID，点右侧添加",
                               **{"persistent-hint": True,
                                  "prepend-inner-icon": "mdi-magnify"}),
+                        {"component": "VCol",
+                         "props": {"cols": 6, "md": 2},
+                         "content": [{"component": "VBtn", "props": {
+                             "color": "primary", "variant": "tonal",
+                             "block": True, "text": "添加",
+                             "onclick": {
+                                 "method": "resources/add",
+                                 "params": {
+                                     "query": "{{ add_tmdb_query }}"}}}}]},
                     ]},
+                    {"component": "div",
+                     "props": {"class": "text-caption "
+                                        "text-medium-emphasis mt-1"},
+                     "content": [span(
+                         "点「添加」即加入下方资源列表（保存或重开"
+                         "配置页刷新列表）；不点添加直接保存也会添加。")]},
                     {"component": "div", "props": {"class": "mt-2"},
                      "content": [chip(
                          f"管理中 {len(self._resources)} 个资源",
@@ -1393,23 +1459,31 @@ class VarietyResourceManager(_PluginBase):
                 src = "订阅" if res["source"] == "sub" else "手动添加"
                 status = "管理中" if res["enabled"] else "已停用"
                 status_color = "success" if res["enabled"] else "warning"
-                # 左侧只放剧名+季，旁边「移除管理」开关（保存生效），
-                # 不展示规则关键字，细节全在右栏
+                # 左侧只放剧名+季，右侧 × 按钮移除（v1.5.3，
+                # 不再用开关）；名字 flex-grow-1 + text-truncate，
+                # × 固定小尺寸不挡名字。不展示规则关键字
                 left_tabs.append({
                     "component": "VTab",
                     "props": {"value": key, "class": "text-left"},
                     "content": [{"component": "div",
                                  "props": {"class": "d-flex align-center "
-                                                    "justify-space-between "
                                                     "w-100 py-1"},
                                  "content": [
-                        span(f"{'●' if res['enabled'] else '○'} "
-                             f"{res['title']} S{res['season']:02d}"),
-                        {"component": "VSwitch",
-                         "props": {"model": prefix + "remove",
-                                   "label": "移除管理",
-                                   "density": "compact",
-                                   "hide-details": True}},
+                        {"component": "span",
+                         "props": {"class": "flex-grow-1 text-truncate "
+                                            "text-left"},
+                         "text": f"{'●' if res['enabled'] else '○'} "
+                                 f"{res['title']} S{res['season']:02d}"},
+                        {"component": "VBtn", "props": {
+                            "icon": "mdi-close", "size": "x-small",
+                            "variant": "text", "color": "error",
+                            "class": "flex-shrink-0 ms-2",
+                            "onclick": {
+                                "method": "resources/delete",
+                                "params": {"key": key},
+                                "confirm_text":
+                                    f"确定将 {res['title']} "
+                                    "移出管理吗？"}}},
                     ]}]})
                 title = res["title"] + (
                     f" ({res['year']})" if res["year"] else "")
@@ -1460,11 +1534,12 @@ class VarietyResourceManager(_PluginBase):
                             {"component": "VRow", "content": [
                                 field("VTextField", prefix + "download_dir",
                                       "下载目录覆盖", md=6,
-                                      hint="可选，空=全局配置",
+                                      hint="可选，空=全局下载目录",
                                       **{"persistent-hint": True}),
                                 field("VTextField", prefix + "library_dir",
-                                      "入库目录覆盖", md=6,
-                                      hint="可选，空=全局配置",
+                                      "整理入库根目录", md=6,
+                                      hint="该资源的入库根目录，"
+                                           "如 /video/mpv2links/tv/综艺",
                                       **{"persistent-hint": True}),
                             ]},
                         ]},
@@ -1531,17 +1606,15 @@ class VarietyResourceManager(_PluginBase):
         return form, defaults
 
     def get_page(self) -> list[dict]:
-        """详情页两页签：文件统计 / 订阅活动（v1.5.1 去掉纳入管理）。
+        """详情页：文件统计（v1.5.3 去掉订阅活动页签）。
 
         v1.5.0 与配置页「资源管理」同一套视觉：顶部总览条 +
         左资源列表（纵向 VTabs）/ 右详情（VWindow）共用 model 联动，
         卡片 + chips + 进度条，手机端左右栏上下堆叠。
         """
-        import datetime as _dt
         records = list((self.get_data("records") or {}).values())
         pending = self.get_data("pending") or []
         totals = self.get_data("s0_totals") or {}
-        events = self.get_data("events") or []
         stats_by_key = {r["key"]: resource_stats(r, records,
                                                   totals.get(r["key"]))
                         for r in self._resources}
@@ -1682,7 +1755,7 @@ class VarietyResourceManager(_PluginBase):
                  "warning" if agg["pending"] else None),
             tile("失败", agg["failed"],
                  "error" if agg["failed"] else None),
-            tile("活动事件", len(events)),
+            tile("记录总数", len(records)),
         ]}])
 
         # ---- 文件统计：左选资源 → 右选集（TMDB S0 按关键字规则
@@ -1720,8 +1793,8 @@ class VarietyResourceManager(_PluginBase):
 
         if not self._resources:
             files_tab = [alert(
-                "尚未纳入管理资源：到配置页「资源管理」打开订阅的"
-                "「纳入管理」开关，或用 TMDB 搜索添加。", "warning")]
+                "尚未纳入管理资源：到配置页「资源管理」用订阅下拉"
+                "或 TMDB 搜索添加。", "warning")]
         else:
             left_items, right_items = [], []
             for res in self._resources:
@@ -1802,10 +1875,31 @@ class VarietyResourceManager(_PluginBase):
                                 "text-subtitle-1 mt-1"),
                         ]
                         if missing:
+                            detail.append(div(
+                                [chip("下载：未下载", "warning"),
+                                 chip("入库：未入库")]))
                             detail.append(alert(
                                 "未获取：TMDB 上有这一集，尚未搜索到"
                                 "符合关键字规则的资源，或还没运行一轮。"))
                         else:
+                            best = row["records"][0]
+                            dl = ("已下载" if best.get("status") in
+                                  ("organized", "pending_downloaded")
+                                  or best.get("files") else
+                                  status_label(best)
+                                  if best.get("status") == "downloading"
+                                  else "未下载")
+                            detail.append(div([
+                                chip(f"下载：{dl}",
+                                     "success" if dl == "已下载"
+                                     else "info" if "下载中" in dl
+                                     else "warning"),
+                                chip("入库：已入库"
+                                     if row["status"] == "organized"
+                                     else "入库：未入库",
+                                     "success"
+                                     if row["status"] == "organized"
+                                     else None)]))
                             for r in row["records"]:
                                 detail.extend(record_detail(r))
                         ep_panels.append({
@@ -1867,90 +1961,5 @@ class VarietyResourceManager(_PluginBase):
                            "_files_resource", left_items),
                 right_panel("_files_resource", right_items)]}]
 
-        # ---- 订阅活动：分类页签（带计数）+ 按日分组时间线卡片 ----
-        type_color = {"error": "error", "linked": "success",
-                      "download_completed": "success",
-                      "download_added": "info", "pending": "warning",
-                      "search": "primary", "run": "primary",
-                      "exists": None, "skipped": None}
-
-        def timeline(evts):
-            if not evts:
-                return [alert(
-                    "暂无此类活动记录，运行一轮后这里显示"
-                    "搜索/下载/入库过程。")]
-            out = []
-            if len(evts) > 200:
-                out.append(alert(
-                    f"仅展示最近 200 条，共 {len(evts)} 条，"
-                    "完整记录见 API /events。"))
-            for group in group_events_by_date(evts[-200:]):
-                items = []
-                for ev in group["events"]:
-                    when = _dt.datetime.fromtimestamp(
-                        ev.get("ts", 0)).strftime("%H:%M")
-                    body = [div(
-                        [chip(when),
-                         chip(ev.get("type_label"),
-                              type_color.get(ev.get("type")))]
-                        + ([chip(ev["resource_title"])]
-                           if ev.get("resource_title") else [])),
-                        div([span(ev.get("title") or "")],
-                            "text-subtitle-2 mt-1")]
-                    body.extend(
-                        div([span(line)],
-                            "text-caption text-medium-emphasis text-break")
-                        for line in str(ev.get("detail") or "").split("\n")
-                        if line)
-                    items.append({"component": "VTimelineItem", "props": {
-                        "dot-color": (type_color.get(ev.get("type"))
-                                      or "primary"),
-                        "size": "small"},
-                        "content": body})
-                out.append(card(
-                    [span(group["label"]),
-                     chip(f"{len(group['events'])} 条", "primary")],
-                    [{"component": "VTimeline",
-                      "props": {"side": "end", "density": "compact"},
-                      "content": items}]))
-            return out
-
-        activity_filters = [("all", "全部", None),
-                            ("search", "搜索", {"search", "run"}),
-                            ("download", "下载",
-                             {"download_added", "download_completed"}),
-                            ("linked", "入库", {"linked", "exists"}),
-                            ("pending", "待确认", {"pending"}),
-                            ("error", "错误", {"error"})]
-        filtered = {key: (events if types is None else
-                          [e for e in events if e.get("type") in types])
-                    for key, _, types in activity_filters}
-        activity_tab = [
-            card(None, [
-                {"component": "VTabs",
-                 "props": {"model": "_activity_tab", "color": "primary"},
-                 "content": [
-                    {"component": "VTab", "props": {"value": key},
-                     "content": [span(f"{label}（{len(filtered[key])}）")]}
-                    for key, label, _ in activity_filters]}]),
-            {"component": "VWindow", "props": {"model": "_activity_tab"},
-             "content": [
-                {"component": "VWindowItem", "props": {"value": key},
-                 "content": timeline(filtered[key])}
-                for key, _, _ in activity_filters]}]
-
         return [overview,
-                {"component": "VTabs",
-                 "props": {"model": "_page_tab", "color": "primary"},
-                 "content": [
-                    {"component": "VTab", "props": {"value": "files"},
-                     "content": [span("文件统计")]},
-                    {"component": "VTab", "props": {"value": "activity"},
-                     "content": [span(f"订阅活动（{len(events)}）")]}]},
-                {"component": "VWindow", "props": {"model": "_page_tab"},
-                 "content": [
-                    {"component": "VWindowItem", "props": {"value": "files"},
-                     "content": files_tab},
-                    {"component": "VWindowItem",
-                     "props": {"value": "activity"},
-                     "content": activity_tab}]}]
+                card([span("文件统计")], files_tab, cls="")]
