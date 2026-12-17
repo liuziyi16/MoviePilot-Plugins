@@ -78,29 +78,76 @@ def test_get_page_left_right_layout_and_empty_state():
                   "s0_episode": 190, "progress": 0.5}},
         "pending": [{"key": "c", "sub_id": "sub35", "title": "待确认种子"}],
         "s0_totals": {"sub35": 10},
+        # S0 持久缓存：集列表按关键字规则过滤（纯享排除、往季排除）
+        "s0_cache": {"231620": {"ts": now, "episodes": [
+            {"episode_number": 189, "name": "第4季 第7期加更",
+             "air_date": "2026-12-01"},
+            {"episode_number": 190, "name": "第4季 第7期还有加更",
+             "air_date": ""},
+            {"episode_number": 192, "name": "第4季 第8期加更",
+             "air_date": ""},
+            {"episode_number": 191, "name": "第4季 第8期纯享",
+             "air_date": ""},
+            {"episode_number": 150, "name": "第3季 第7期加更",
+             "air_date": ""}]}},
         "events": [make_event("search", res, "搜索完成", ts=now - 3600),
                    make_event("linked", res, "已入库", ts=now),
                    make_event("error", res, "出错", ts=now - 90000)],
     }
     page = plugin.get_page()
     text = json.dumps(page, ensure_ascii=False)
-    for needle in ("文件统计", "订阅活动（3）", "纳入管理（2）",
+    for needle in ("文件统计", "订阅活动（3）",
                    "资源列表（2）", "S00E189", "入库进度", "全部（3）",
-                   "错误（1）", "管理中资源", "使用全局配置"):
+                   "错误（1）", "管理中资源",
+                   # 集列表：规则过滤后 189/190/192，192 未获取，
+                   # 纯享与往季不出现
+                   "集列表（3 集", "S00E192 · 未获取", "未获取：TMDB",
+                   "应获取", "播出 2026-12-01", "源种子：Natural High"):
         assert needle in text, needle
+    assert "纳入管理（" not in text  # v1.5.1 数据页去掉纳入管理页签
+    assert "第4季 第8期纯享" not in text
+    assert "S00E150" not in text
     nodes = list(_walk(page))
-    # 文件统计/纳入管理均为左纵向列表 + 右 VWindow 共用 model 联动
-    for model in ("_files_resource", "_manage_resource"):
+    # 文件统计左纵向列表 + 右 VWindow 共用 model 联动；
+    # 集列表同样纵向 VTabs + VWindow 联动
+    for model in ("_files_resource", "_files_ep_sub35"):
         tabs = [n for n in nodes if n.get("component") == "VTabs"
                 and n.get("props", {}).get("model") == model]
         wins = [n for n in nodes if n.get("component") == "VWindow"
                 and n.get("props", {}).get("model") == model]
         assert len(tabs) == len(wins) == 1
         assert tabs[0]["props"].get("direction") == "vertical"
-        assert len(tabs[0]["content"]) == len(wins[0]["content"]) == 2
+        expected = 2 if model == "_files_resource" else 3
+        assert len(tabs[0]["content"]) == len(wins[0]["content"]) == expected
     assert not any(n.get("component") == "VDataTableVirtual" for n in nodes)
     # 空状态不崩
     plugin._resources = []
     plugin._data = {}
     assert "尚未纳入管理资源" in json.dumps(
         plugin.get_page(), ensure_ascii=False)
+
+
+def test_get_form_layout_widened_and_left_list_minimal():
+    mod = _load_plugin()
+    from varietyresourcemanager.core import normalize_resource
+    plugin = mod.VarietyResourceManager()
+    plugin._resources = [normalize_resource({
+        "key": "sub35", "title": "现在就出发", "season": 4,
+        "source": "sub", "sub_id": 35, "tmdb_id": 231620,
+        "include": ["加更"], "exclude": ["纯享"]})]
+    plugin._data = {}
+    form, _defaults = plugin.get_form()
+    text = json.dumps(form, ensure_ascii=False)
+    # 窄框长标签已缩短/移入 hint
+    for gone in ("默认 TMDB 季（搜索/期号映射）", "搜索词（空=剧名）",
+                 "TMDB 搜索添加（保存时添加首个剧集结果）",
+                 "订阅 · S04 · 加更"):
+        assert gone not in text, gone
+    for needle in ("定时 Cron", "默认季", "管理中 0 / 0 个资源"
+                   if "管理中 0 / 0" in text else "个资源"):
+        assert needle in text, needle
+    # 年份/默认季不再 md=1 窄框
+    nodes = list(_walk(form))
+    narrow = [n for n in nodes if n.get("component") == "VCol"
+              and n.get("props", {}).get("md") == 1]
+    assert not narrow

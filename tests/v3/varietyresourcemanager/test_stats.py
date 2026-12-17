@@ -4,7 +4,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] /
 "plugins.v3" / "varietyresourcemanager"))
 from core import (TmdbEpisode, append_events, group_events_by_date,
-make_event, resource_stats, s0_target_total, status_label, why_none)
+make_event, resource_stats, s0_episode_rows, s0_target_total,
+status_label, why_none)
 
 S0 = [TmdbEpisode(189, "第4季 第7期加更"),
 TmdbEpisode(190, "第4季 第7期还有加更"),
@@ -56,3 +57,15 @@ def test_why_none():
     assert "不符合关键字" in why_none(
     {"candidates": 5, "related": 2, "matched": 0})
     assert why_none({"downloaded_new": 1}) == ""
+
+
+def test_s0_episode_rows_missing_and_status():
+    rows = s0_episode_rows(S0, ["加更", "还有加更", "花絮"], ["纯享"], 4,
+                           RECS)
+    assert [r["episode_number"] for r in rows] == [189, 190]
+    assert rows[0]["status"] == "organized"
+    assert rows[1]["status"] == "downloading"
+    # 无记录的集 = 未获取；纯享被排除、往季被季过滤
+    rows2 = s0_episode_rows(S0, ["加更", "还有加更"], ["纯享"], 4, [])
+    assert all(r["status"] == "missing" for r in rows2)
+    assert s0_episode_rows(S0, ["花絮"], [], 4, RECS) == []

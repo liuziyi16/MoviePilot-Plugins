@@ -456,13 +456,15 @@ def status_label(record: dict) -> str:
     return label
 
 
-def s0_target_total(episodes: Iterable[TmdbEpisode], include: Iterable[str],
-                    exclude: Iterable[str], season: Optional[int]) -> int:
-    """TMDB S0 中符合关键字规则（且属默认季）的集数 = 应入库总数。
+def filter_s0_episodes(episodes: Iterable[TmdbEpisode],
+                       include: Iterable[str], exclude: Iterable[str],
+                       season: Optional[int]) -> list[TmdbEpisode]:
+    """TMDB S0 中符合资源关键字规则（且属默认季）的集列表。
 
     集名形如「第4季 第7期加更」；无季标记的集名不按季过滤。
+    文件统计页的集列表与应入库总数共用此口径，避免两处不一致。
     """
-    total = 0
+    out = []
     for ep in episodes:
         name = ep.name or ""
         if season:
@@ -470,8 +472,47 @@ def s0_target_total(episodes: Iterable[TmdbEpisode], include: Iterable[str],
             if m and _num(m.group(1)) != season:
                 continue
         if match_include_exclude(name, include, exclude):
-            total += 1
-    return total
+            out.append(ep)
+    return sorted(out, key=lambda e: e.episode_number)
+
+
+def s0_target_total(episodes: Iterable[TmdbEpisode], include: Iterable[str],
+                    exclude: Iterable[str], season: Optional[int]) -> int:
+    """应入库总数 = 符合关键字规则的 S0 集数（与集列表同口径）。"""
+    return len(filter_s0_episodes(episodes, include, exclude, season))
+
+
+# 集状态优先级：同集多条记录时取最靠前的状态展示
+_EP_STATUS_RANK = {"organized": 0, "downloading": 1, "matched_manual": 2,
+                   "pending_downloaded": 3, "pending": 4, "matched": 5,
+                   "download_failed": 6, "torrent_missing": 7,
+                   "exists": 8}
+
+
+def s0_episode_rows(episodes: Iterable[TmdbEpisode],
+                    include: Iterable[str], exclude: Iterable[str],
+                    season: Optional[int],
+                    records: Iterable[dict]) -> list[dict]:
+    """文件统计集列表：规则过滤后的每集一行，挂上对应记录。
+
+    无记录的集 status="missing"（未获取）；同集多记录全部保留在
+    records 里，status 取优先级最高的一条。
+    """
+    by_ep: dict[int, list[dict]] = {}
+    for r in records or []:
+        if r.get("s0_episode"):
+            by_ep.setdefault(int(r["s0_episode"]), []).append(r)
+    rows = []
+    for ep in filter_s0_episodes(episodes, include, exclude, season):
+        mine = by_ep.get(ep.episode_number, [])
+        status = "missing"
+        if mine:
+            status = min(mine, key=lambda r: _EP_STATUS_RANK.get(
+                r.get("status") or "", 9)).get("status") or "missing"
+        rows.append({"episode_number": ep.episode_number,
+                     "name": ep.name, "air_date": ep.air_date,
+                     "status": status, "records": mine})
+    return rows
 
 
 def resource_stats(resource: dict, records: Iterable[dict],
