@@ -5,7 +5,8 @@ MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还�
 自有目录（须在 MP 监控整理目录之外，避免被整理管线误刮削），完成后按 TMDB
 Season 0（Specials）稀疏集号硬链接进媒体库：
   <库>/<剧名> (<年>)/Season 0/<剧名> - S00E189 - 第4季 第7期加更.mkv
-刮削不碰（外部工具负责）。未匹配 TMDB 的进待确认列表，可手动映射。
+v1.5.4 起：入库后自动调 MP 内核写精确 TMDB nfo 并刷新 Emby（可在配置关闭/配 Emby）。
+未匹配 TMDB 的进待确认列表，可手动映射。
 """
 from __future__ import annotations
 
@@ -63,7 +64,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.3"
+    plugin_version = "1.5.4"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -97,6 +98,10 @@ class VarietyResourceManager(_PluginBase):
     _event_buffer: list = []
     _specials_cache: dict = {}
     _qb_clients: dict = {}
+    # v1.5.4：入库后精准刮削 + Emby 刷新
+    _scrape_after_organize = True
+    _emby_url = ""
+    _emby_api_key = ""
 
     # ---------- 生命周期 ----------
     def init_plugin(self, config: Optional[dict] = None) -> None:
@@ -124,6 +129,10 @@ class VarietyResourceManager(_PluginBase):
         self._qb_port = str(config.get("qb_port") or "").strip()
         self._qb_username = (config.get("qb_username") or "").strip()
         self._qb_password = config.get("qb_password") or ""
+        # v1.5.4：刮削/Emby 配置（默认开刮削；Emby 需显式配置才刷新）
+        self._scrape_after_organize = config.get("scrape_after_organize", True) is not False
+        self._emby_url = (config.get("emby_url") or "").strip().rstrip("/")
+        self._emby_api_key = (config.get("emby_api_key") or "").strip()
         self._qb_ssl = bool(config.get("qb_ssl"))
         self._season_dir_fmt = config.get("season_dir_fmt") or "Season {season}"
         # M8：非法季目录格式回退默认，不在整理时抛错/穿越
@@ -792,6 +801,108 @@ class VarietyResourceManager(_PluginBase):
             or "__manual__"
 
     # ---------- qB 直连（绕开 MP 下载链/历史） ----------
+    def _scrape_and_refresh(self, record: dict) -> None:
+        """v1.5.4：入库成功后，用 MP 内核对 files[].dst 写精确 TMDB nfo，
+        再按配置刷新 Emby 同剧同季同集全部版本（mkv+strm）。
+        全程防御式：任何失败只记日志，绝不影响入库主流程。"""
+        if not getattr(self, "_scrape_after_organize", True):
+            return
+        import hashlib as _hl
+        import json as _js
+        import datetime as _dt
+        import urllib.request as _uq
+        import urllib.error as _ue
+        import urllib.parse as _up
+        try:
+            from app.core.config import settings as _st
+            _token = getattr(_st, "API_TOKEN", "") or ""
+            _port = str(getattr(_st, "PORT", 3003) or "3003")
+        except Exception as _e:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：刮削取 MP 配置失败 {_e}")
+            return
+        tmdb_id = str(record.get("tmdb_id") or "").strip()
+        if not tmdb_id:
+            logger.info("综艺资源管理器：记录无 tmdb_id，跳过刮削")
+            return
+        done = dict(self.get_data("scraped_sigs") or {})
+        scraped_paths = []
+        for f in record.get("files", []) or []:
+            dst = str(f.get("dst") or "").strip()
+            if not dst:
+                continue
+            try:
+                from pathlib import Path as _Path
+                p = _Path(dst)
+                sig = _hl.sha256((dst + "|" + tmdb_id).encode("utf-8")).hexdigest()[:16]
+                nfo = p.with_suffix(".nfo")
+                # 已有真 TMDB nfo -> 跳过，避免覆盖用户精修
+                if done.get(sig) or (nfo.exists() and 'type="tmdb"' in
+                                     nfo.read_text(encoding="utf-8", errors="replace")):
+                    done[sig] = True
+                    continue
+                if not p.exists():
+                    logger.warning(f"综艺资源管理器：刮削目标不存在 {dst}")
+                    continue
+                # overwrite 前备份原 nfo
+                if nfo.exists():
+                    ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    try:
+                        nfo.with_name(nfo.name + ".bak_scrape_" + ts).write_bytes(nfo.read_bytes())
+                    except Exception:  # noqa: BLE001
+                        pass
+                q = _up.urlencode({"media_source": "tmdb", "media_id": tmdb_id,
+                                   "type_name": "电视剧"})
+                body = {"path": dst, "storage": "local", "type": "file", "name": p.stem}
+                req = _uq.Request(
+                    "http://127.0.0.1:%s/api/v1/media/scrape/local?%s" % (_port, q),
+                    data=_js.dumps(body).encode("utf-8"),
+                    headers={"X-API-Key": _token, "Content-Type": "application/json"},
+                    method="POST")
+                with _uq.urlopen(req, timeout=90) as _r:
+                    _r.read()
+                if nfo.exists():
+                    done[sig] = True
+                    scraped_paths.append(dst)
+                    logger.info(f"综艺资源管理器：已精确刮削 {p.name}")
+            except Exception as _e:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：刮削失败 {dst} -> {_e}")
+        if done:
+            self.save_data("scraped_sigs", done)
+        # Emby 刷新（可选）
+        if not scraped_paths or not getattr(self, "_emby_url", "") or not getattr(self, "_emby_api_key", ""):
+            return
+        try:
+            _base = self._emby_url
+            _hdr = {"X-Emby-Token": self._emby_api_key}
+            _req = _uq.Request(
+                _base + "/emby/Items?Recursive=true&IncludeItemTypes=Episode&"
+                        "Fields=Path,SeriesId,IndexNumber,ParentIndexNumber",
+                headers=_hdr)
+            items = _js.load(_uq.urlopen(_req, timeout=60)).get("Items", [])
+            refreshed = set()
+            for p in scraped_paths:
+                anchor_item = next((i for i in items if i.get("Path") == p), None)
+                if not anchor_item:
+                    continue
+                sid = anchor_item.get("SeriesId")
+                sea = anchor_item.get("ParentIndexNumber")
+                ep = anchor_item.get("IndexNumber")
+                for i in [x for x in items if x.get("SeriesId") == sid
+                          and x.get("ParentIndexNumber") == sea and x.get("IndexNumber") == ep]:
+                    iid = i.get("Id")
+                    if not iid or iid in refreshed:
+                        continue
+                    try:
+                        rq = _uq.Request(_base + f"/emby/Items/{iid}/Refresh?Recursive=false",
+                                         data=b"", method="POST", headers=_hdr)
+                        _uq.urlopen(rq, timeout=30).read()
+                        refreshed.add(iid)
+                    except Exception:  # noqa: BLE001
+                        pass
+            logger.info(f"综艺资源管理器：Emby 刷新 {len(refreshed)} 条")
+        except Exception as _e:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：Emby 刷新失败 {_e}")
+
     @staticmethod
     def _conf_get(conf, *keys):
         for key in keys:
@@ -1100,6 +1211,11 @@ class VarietyResourceManager(_PluginBase):
                     text=f"{record['show']} {record.get('ep_title') or ''}")
             except Exception as err:  # noqa: BLE001
                 logger.warning(f"综艺资源管理器：通知发送失败 {err}")
+            # v1.5.4：入库成功后精确刮削 + 刷 Emby（失败只记日志，不影响入库）
+            try:
+                self._scrape_and_refresh(record)
+            except Exception as err:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：刮削/刷新环节异常 {err}")
             return 1
         return 0
 
@@ -1297,6 +1413,19 @@ class VarietyResourceManager(_PluginBase):
                 field("VSwitch", "enabled", "启用插件", cols=6, md=6),
                 field("VSwitch", "onlyonce", "立即运行一次",
                       cols=6, md=6),
+            ]},
+            {"component": "VRow", "content": [
+                field("VSwitch", "scrape_after_organize", "入库后精准刮削", md=6,
+                      hint="入库后调 MP 内核写精确 TMDB nfo（跳过已有 TMDB nfo）",
+                      **{"persistent-hint": True}),
+            ]},
+            {"component": "VRow", "content": [
+                field("VTextField", "emby_url", "Emby 地址（可选）", md=6,
+                      hint="如 http://192.168.110.33:8096，留空不刷新 Emby",
+                      **{"persistent-hint": True}),
+                field("VTextField", "emby_api_key", "Emby API Key（可选）", md=6,
+                      hint="仅刷新用；留空则只刮削不刷新",
+                      **{"persistent-hint": True}),
             ]},
             {"component": "VRow", "content": [
                 field("VTextField", "cron", "定时 Cron", md=6,
