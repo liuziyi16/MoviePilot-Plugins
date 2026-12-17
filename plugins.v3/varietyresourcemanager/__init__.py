@@ -16,6 +16,12 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Optional
 
+try:
+    from fastapi import Body
+except Exception:  # 测试/无 FastAPI 环境：Body(default) 直接返回 default
+    def Body(default: Any = None, **_: Any) -> Any:
+        return default
+
 from apscheduler.triggers.cron import CronTrigger
 
 from app.plugins import _PluginBase
@@ -67,7 +73,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.8.0"
+    plugin_version = "1.8.1"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -1306,7 +1312,14 @@ class VarietyResourceManager(_PluginBase):
         return {"success": True, "message": "",
                 "data": {"records": records, "pending": pending}}
 
-    def api_map_pending(self, key: str, s0_episode: int, ep_title: str = "") -> dict:
+    def api_map_pending(self, key: str = "", s0_episode: int = 0,
+                        ep_title: str = "",
+                        payload: dict = Body(default=None)) -> dict:
+        # v1.8.1: 前端 POST 以 JSON body 传参；兼容直接调用
+        if payload:
+            key = payload.get("key", key)
+            s0_episode = payload.get("s0_episode", s0_episode)
+            ep_title = payload.get("ep_title", ep_title) or ""
         records: dict = self.get_data("records") or {}
         pending: list = self.get_data("pending") or []
         record = records.get(key)
@@ -1352,7 +1365,11 @@ class VarietyResourceManager(_PluginBase):
         return {"success": True, "message": "",
                 "data": self._search_media(keyword)}
 
-    def api_check_path(self, path: str = "") -> dict:
+    def api_check_path(self, path: str = "",
+                       payload: dict = Body(default=None)) -> dict:
+        # v1.8.1: 兼容前端 POST body
+        if payload:
+            path = payload.get("path", path) or ""
         result = check_path(path or self._download_dir)
         return {"success": result["ok"], "message": result["message"],
                 "data": result}
@@ -1360,8 +1377,18 @@ class VarietyResourceManager(_PluginBase):
     def api_add_resource(self, keyword: str = "", title: str = "",
                          tmdb_id: int = 0, year: str = "",
                          season: int = 1, sub_id: int = 0,
-                         query: str = "") -> dict:
+                         query: str = "",
+                         payload: dict = Body(default=None)) -> dict:
         """「添加」按钮入口：sub_id=订阅添加，query=TMDB 名字/ID。"""
+        # v1.8.1: 前端 POST 以 JSON body 传参；兼容直接调用
+        if payload:
+            keyword = payload.get("keyword", keyword) or ""
+            title = payload.get("title", title) or ""
+            tmdb_id = payload.get("tmdb_id", tmdb_id) or 0
+            year = payload.get("year", year) or ""
+            season = payload.get("season", season) or 1
+            sub_id = payload.get("sub_id", sub_id) or 0
+            query = payload.get("query", query) or ""
         config = {"add_keyword": keyword, "add_title": title,
                   "add_tmdb_id": str(tmdb_id or ""), "add_year": year,
                   "add_season": season,
@@ -1383,14 +1410,36 @@ class VarietyResourceManager(_PluginBase):
                            "（页面自动刷新）",
                 "data": added[0]}
 
-    def api_update_resource(self, key: str, enabled: Optional[bool] = None,
+    def api_update_resource(self, key: str = "",
+                            enabled: Optional[bool] = None,
                             season: Optional[int] = None,
                             keyword: Optional[str] = None,
                             include: Optional[str] = None,
                             exclude: Optional[str] = None,
                             library_dir: Optional[str] = None,
-                            download_dir: Optional[str] = None) -> dict:
-        """部分更新（M11）：未传字段不覆盖；include/exclude 传空串=清空。"""
+                            download_dir: Optional[str] = None,
+                            payload: dict = Body(default=None)) -> dict:
+        """部分更新（M11）：未传字段不覆盖；include/exclude 传空串=清空。
+
+        v1.8.1: 前端 POST 以 JSON body 传参（{key, include|exclude|enabled|season}），
+        散参数被 FastAPI 当 query 导致 key 缺失 422；改用 Body 接收并兼容直接调用。
+        """
+        if payload:
+            key = payload.get("key", key)
+            if "enabled" in payload:
+                enabled = payload["enabled"]
+            if "season" in payload:
+                season = payload["season"]
+            if "keyword" in payload:
+                keyword = payload["keyword"]
+            if "include" in payload:
+                include = payload["include"]
+            if "exclude" in payload:
+                exclude = payload["exclude"]
+            if "library_dir" in payload:
+                library_dir = payload["library_dir"]
+            if "download_dir" in payload:
+                download_dir = payload["download_dir"]
         for i, res in enumerate(self._resources):
             if res["key"] == key:
                 updated = dict(res)
@@ -1414,7 +1463,11 @@ class VarietyResourceManager(_PluginBase):
                         "data": self._resources[i]}
         return {"success": False, "message": "资源不存在", "data": None}
 
-    def api_delete_resource(self, key: str) -> dict:
+    def api_delete_resource(self, key: str = "",
+                            payload: dict = Body(default=None)) -> dict:
+        # v1.8.1: 兼容前端 POST body
+        if payload:
+            key = payload.get("key", key)
         before = len(self._resources)
         self._resources = [r for r in self._resources if r["key"] != key]
         self.save_data("managed_resources", self._resources)
