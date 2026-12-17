@@ -112,7 +112,25 @@ def test_get_page_left_right_layout_and_empty_state():
     # PageRender 不绑定 model，页面不得残留 VTabs/VWindow/model
     panels = [n for n in nodes if n.get("component") == "VExpansionPanel"]
     assert [n["props"]["value"] for n in panels] == [
+        "manage_sub35", "manage_tmdb1",
         "sub35", 189, 190, 192, "tmdb1"]
+    # v1.6.1 数据页即时按钮：events.click 调 API（PageRender 源码机制）
+    btns = [n for n in nodes if n.get("component") == "VBtn"]
+    assert btns and all(
+        n["events"]["click"]["api"].startswith(
+            "plugin/VarietyResourceManager/")
+        and n["events"]["click"]["method"] == "post"
+        and isinstance(n["events"]["click"]["params"], dict)
+        and n.get("text") for n in btns)
+    apis = {(n["events"]["click"]["api"],
+             json.dumps(n["events"]["click"]["params"],
+                        sort_keys=True)) for n in btns}
+    assert any(a.endswith("/resources/delete") and '"sub35"' in prm
+               for a, prm in apis)  # × 移除即时
+    assert any(a.endswith("/resources/update") and '"enabled": false'
+               in prm for a, prm in apis)  # 停用即时
+    assert "资源管理" in text and "从订阅添加" in text
+    assert "默认季 = 搜索与期号映射用的季" in text
     assert not any(n.get("component") in ("VTabs", "VWindow")
                    for n in nodes)
     assert not any("model" in n.get("props", {}) for n in nodes)
@@ -140,8 +158,7 @@ def test_get_form_layout_widened_and_left_list_minimal():
                  "TMDB 搜索添加（保存时添加首个剧集结果）",
                  "订阅 · S04 · 加更"):
         assert gone not in text, gone
-    for needle in ("定时 Cron", "默认季", "管理中 0 / 0 个资源"
-                   if "管理中 0 / 0" in text else "个资源"):
+    for needle in ("定时 Cron", "文本配置"):
         assert needle in text, needle
     # 年份/默认季不再 md=1 窄框
     nodes = list(_walk(form))
@@ -155,7 +172,7 @@ def test_version_consistent_everywhere():
     # history 降序且首项即当前版本（此前升序与市场惯例相反）
     mod = _load_plugin()
     version = mod.VarietyResourceManager.plugin_version
-    assert version == "1.6.0"
+    assert version == "1.6.1"
     for fname in ("package.v3.json", "package.v3-entry.json"):
         entry = json.loads((ROOT / fname).read_text())[
             "VarietyResourceManager"]
@@ -177,9 +194,8 @@ def test_get_form_v152_dual_search_sticky_no_manual_qb():
     form, defaults = plugin.get_form()
     text = json.dumps(form, ensure_ascii=False)
     # 双搜索框一行：订阅下拉 + TMDB 搜索（名字或 ID）
-    for needle in ("从订阅添加", "TMDB 搜索添加", "add_sub_id",
-                   "add_tmdb_query", "检测目录", "整理入库根目录",
-                   "资源列表（1）", "管理中 1 个资源"):
+    for needle in ("TMDB 搜索添加", "add_tmdb_query", "检测目录",
+                   "整理入库根目录", "资源管理已搬到"):
         assert needle in text, needle
     # 手动 qB 填写与旧复杂搜索框/纳入开关全部去掉
     for gone in ("手动 qB 地址", "qb_host", "qb_password",
@@ -187,17 +203,11 @@ def test_get_form_v152_dual_search_sticky_no_manual_qb():
                  '"label": "纳入管理"', "res_sub35_managed", "__manual__"):
         assert gone not in text, gone
     # 页签头 sticky 固定
-    assert "position: sticky" in text
-    assert defaults["add_sub_id"] is None
     assert defaults["add_tmdb_query"] == ""
-    assert "移除管理" not in text  # v1.5.3 × 按钮替代开关
     assert '"label": "整理入库根目录"' in text
-    # 左列表不展示规则关键字（右栏 chips 除外，左 tab 内无关键字）
-    nodes = list(_walk(form))
-    left = [n for n in nodes if n.get("component") == "VTabs"
-            and n.get("props", {}).get("model") == "_selected_resource"]
-    assert len(left) == 1
-    assert "加更" not in json.dumps(left[0], ensure_ascii=False)
+    # v1.6.1 配置页无资源管理页签/双搜索/左列表
+    for gone in ("add_sub_id", "_selected_resource", "资源列表（1）"):
+        assert gone not in text, gone
 
 
 def test_check_path_and_add_api(tmp_path):
@@ -244,43 +254,36 @@ def test_form_linkage_and_button_schema_regression():
     plugin._data = {}
     form, defaults = plugin.get_form()
     nodes = list(_walk(form))
-    # VTabs/VWindow 配对
-    tabs = [n for n in nodes if n.get("component") == "VTabs"]
-    wins = [n for n in nodes if n.get("component") == "VWindow"]
-    assert {n["props"]["model"] for n in tabs} == \
-        {n["props"]["model"] for n in wins} == {"_tab", "_selected_resource"}
-    for tab in tabs:
-        model = tab["props"]["model"]
-        win = next(n for n in wins if n["props"]["model"] == model)
-        tab_values = [c["props"]["value"] for c in tab["content"]]
-        win_values = [c["props"]["value"] for c in win["content"]]
-        assert tab_values == win_values, model
-        assert defaults[model] in tab_values, model
-    # 所有 model 字段有默认值（含 VAutocomplete/VCombobox/开关/输入）
+    # v1.6.1 配置页只剩基础配置：无 VTabs/VWindow 联动残留
+    assert not any(n.get("component") in ("VTabs", "VWindow")
+                   for n in nodes)
     for n in nodes:
         model = n.get("props", {}).get("model")
         if model:
             assert model in defaults, (n.get("component"), model)
-    # 按钮 schema 完整
     buttons = [n for n in nodes if n.get("component") == "VBtn"]
-    assert len(buttons) == 5  # 检测 + 添加x2 + ×x2
+    assert [b["text"] for b in buttons] == ["检测目录"]
     for btn in buttons:
-        assert btn.get("text"), btn
         assert "text" not in btn.get("props", {}), btn
         onclick = btn["props"].get("onclick")
-        assert isinstance(onclick, str) and onclick.startswith("function"), btn
-    labels = [b["text"] for b in buttons]
-    assert labels.count("添加") == 2 and "检测目录" in labels
-    # × 每资源一个，置 remove 标记且左 tab 带 show 隐藏
-    crosses = [b for b in buttons if b["text"] == "×"]
-    assert len(crosses) == 2
+        assert isinstance(onclick, str) \
+            and onclick.startswith("function"), btn
+    assert "_dl_check_pending" in buttons[0]["props"]["onclick"]
+    # 数据页即时按钮回归：每资源 ×/启用切换/季±/关键字切换齐全
+    plugin._data = {}
+    page = plugin.get_page()
+    pnodes = list(_walk(page))
+    pbtns = [n for n in pnodes if n.get("component") == "VBtn"]
     for key in ("sub35", "tmdb1"):
-        assert any(f"model.res_{key}_remove = true" in b["props"]["onclick"]
-                   for b in crosses), key
-        tab = next(n for n in nodes if n.get("component") == "VTab"
-                   and n.get("props", {}).get("value") == key)
-        assert f"!res_{key}_remove" in tab["props"]["show"]
-    # 添加/检测按钮置 pending 标记，defaults 有初始值
-    assert any("_add_sub_pending" in b["props"]["onclick"] for b in buttons)
-    assert any("_add_tmdb_pending" in b["props"]["onclick"] for b in buttons)
-    assert any("_dl_check_pending" in b["props"]["onclick"] for b in buttons)
+        mine = [b for b in pbtns
+                if b["events"]["click"]["params"].get("key") == key]
+        texts = [b["text"] for b in mine]
+        assert "× 移除管理" in texts, key
+        assert any(t in ("启用", "停用") for t in texts), key
+        assert "默认季 −" in texts and "默认季 ＋" in texts, key
+        # 关键字预设切换：include/exclude 各一排
+        kw = [b for b in mine if "include" in
+              b["events"]["click"]["params"]
+              or "exclude" in b["events"]["click"]["params"]]
+        assert len(kw) >= 20, (key, len(kw))
+    assert not any("model" in n.get("props", {}) for n in pnodes)

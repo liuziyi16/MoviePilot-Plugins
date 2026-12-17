@@ -146,6 +146,10 @@ chips、目录与待确认清单）；订阅活动分类页签带计数，按日
 - 解析容错：Helper 不可用时回退 `ServiceConfigHelper.get_mediaserver_configs()`，
   字段兼容 host/url/base_url 与 apikey/api_key/token。
 
+## v1.7.0 资源管理搬到查看数据页
+
+资源管理搬到「查看数据」页点击即生效（查 MP 前端 PageRender 源码：节点 events.click={api,method,params} 调插件 API 后宿主自动刷新页面）：从订阅添加、× 移除、启用/停用、默认季 ±、包含/排除关键字预设切换均点击即生效无需保存；配置页只留基础配置（自由文本 TMDB 搜索添加、每资源搜索词/目录因 PageRender 无 model 通道仍留配置页）；文件统计保留。
+
 ## v1.6.0 按钮与联动修复
 - 查 MP 前端 FormRender/PageRender 源码定位三处问题：按钮标签放
   `props.text` 会被渲染器生成的空默认插槽盖掉（只剩空框），
