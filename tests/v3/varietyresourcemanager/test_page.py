@@ -151,3 +151,52 @@ def test_get_form_layout_widened_and_left_list_minimal():
     narrow = [n for n in nodes if n.get("component") == "VCol"
               and n.get("props", {}).get("md") == 1]
     assert not narrow
+
+
+def test_version_consistent_everywhere():
+    # v1.5.2：plugin_version / package / entry 全处一致，
+    # history 降序且首项即当前版本（此前升序与市场惯例相反）
+    mod = _load_plugin()
+    version = mod.VarietyResourceManager.plugin_version
+    assert version == "1.5.2"
+    for fname in ("package.v3.json", "package.v3-entry.json"):
+        entry = json.loads((ROOT / fname).read_text())[
+            "VarietyResourceManager"]
+        assert entry["version"] == version, fname
+        keys = list(entry["history"])
+        assert keys[0] == f"v{version}", fname
+        assert keys == sorted(keys, reverse=True), fname
+
+
+def test_get_form_v152_dual_search_sticky_no_manual_qb():
+    mod = _load_plugin()
+    from varietyresourcemanager.core import normalize_resource
+    plugin = mod.VarietyResourceManager()
+    plugin._resources = [normalize_resource({
+        "key": "sub35", "title": "现在就出发", "season": 4,
+        "source": "sub", "sub_id": 35, "tmdb_id": 231620,
+        "include": ["加更"], "exclude": ["纯享"]})]
+    plugin._data = {}
+    form, defaults = plugin.get_form()
+    text = json.dumps(form, ensure_ascii=False)
+    # 双搜索框一行：订阅下拉 + TMDB 搜索（名字或 ID）
+    for needle in ("从订阅添加", "TMDB 搜索添加", "add_sub_id",
+                   "add_tmdb_query", "移除管理", "res_sub35_remove",
+                   "资源列表（1）", "管理中 1 个资源"):
+        assert needle in text, needle
+    # 手动 qB 填写与旧复杂搜索框/纳入开关全部去掉
+    for gone in ("手动 qB 地址", "qb_host", "qb_password",
+                 "add_keyword", "add_title", "add_tmdb_id",
+                 '"label": "纳入管理"', "res_sub35_managed", "__manual__"):
+        assert gone not in text, gone
+    # 页签头 sticky 固定
+    assert "position: sticky" in text
+    assert defaults["add_sub_id"] is None
+    assert defaults["add_tmdb_query"] == ""
+    assert defaults["res_sub35_remove"] is False
+    # 左列表不展示规则关键字（右栏 chips 除外，左 tab 内无关键字）
+    nodes = list(_walk(form))
+    left = [n for n in nodes if n.get("component") == "VTabs"
+            and n.get("props", {}).get("model") == "_selected_resource"]
+    assert len(left) == 1
+    assert "加更" not in json.dumps(left[0], ensure_ascii=False)

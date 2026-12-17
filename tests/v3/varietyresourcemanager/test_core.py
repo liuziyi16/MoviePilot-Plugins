@@ -119,3 +119,13 @@ def test_sync_managed_form_toggle_off_removes():
 
 def test_sync_managed_form_legacy_none():
     assert sync_managed_form([], SUBS, {"managed_subs": [35]}) is None
+
+
+def test_apply_manage_form_remove_switch():
+    from core import apply_manage_form
+    existing = [normalize_resource({"sub_id": 35, "title": "现在就出发"}),
+                normalize_resource({"tmdb_id": 9, "title": "手动"})]
+    out = apply_manage_form(existing, {"res_sub35_remove": True,
+                                       "add_sub_id": None,
+                                       "add_tmdb_query": ""})
+    assert [r["key"] for r in out] == ["tmdb9"]

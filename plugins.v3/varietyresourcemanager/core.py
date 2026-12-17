@@ -403,7 +403,7 @@ def apply_form_values(resources: list[dict], config: dict) -> list[dict]:
         if not any(k.startswith(prefix) for k in config):
             out.append(res)
             continue
-        if config.get(prefix + "delete"):
+        if config.get(prefix + "delete") or config.get(prefix + "remove"):
             continue
         updated = dict(res)
         for field in ("enabled", "season", "keyword",
@@ -725,3 +725,13 @@ def sync_managed_form(resources: list[dict], subs_by_id: dict,
     custom = [r for r in resources if r["source"] != "sub"]
     out.extend(apply_form_values(custom, config))
     return out
+
+
+def apply_manage_form(resources: list[dict], config: dict) -> list[dict]:
+    """v1.5.2 资源管理表单回写：左列表即管理中资源。
+
+    每项旁「移除管理」开关（res_<key>_remove）打开即移出；
+    其余面板字段（启用/季/关键字/目录）照常回写。添加走
+    add_sub_id / add_tmdb_query，由插件层处理，不在此处。
+    """
+    return apply_form_values(resources, config)

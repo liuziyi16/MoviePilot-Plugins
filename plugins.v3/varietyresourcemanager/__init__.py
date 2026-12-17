@@ -29,18 +29,41 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    group_events_by_date, hardlink, is_within, make_event,
                    match_include_exclude, match_tmdb_special, migrate_legacy,
                    normalize_resource, parse_extra, resource_key,
-                   sync_managed_form,
+                   apply_manage_form, sync_managed_form,
                    resource_stats, s0_episode_rows, s0_target_total, safe_name,
                    safe_season_dir, should_retry, status_label, why_none)
 from .qb import QbClient, magnet_hash, validate_torrent_bytes
 
+
+def _is_new_manage_form(config: dict) -> bool:
+    """v1.5.2 资源管理表单标记：双搜索框字段存在即新表单。"""
+    return "add_sub_id" in config or "add_tmdb_query" in config
+
+
+def _cleaned_config(config: dict, resources: list) -> dict:
+    """清掉一次性/旧表单字段，防移除的资源被旧开关复活。
+
+    add_* 添加字段用完即清；res_*_managed/_delete/_remove 为
+    一次性开关，处理完即清；managed_subs 同步为当前订阅资源。
+    """
+    cleaned = {k: v for k, v in config.items()
+               if not (k.startswith("res_") and k.endswith(
+                   ("_managed", "_delete", "_remove")))}
+    for key in ("add_keyword", "add_title", "add_tmdb_id", "add_year",
+                "add_sub_id", "add_tmdb_query"):
+        if cleaned.get(key):
+            cleaned[key] = ""
+    if _is_new_manage_form(config):
+        cleaned["managed_subs"] = [r["sub_id"] for r in resources
+                                   if r["source"] == "sub"]
+    return cleaned
 
 
 class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.1"
+    plugin_version = "1.5.2"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -178,7 +201,8 @@ class VarietyResourceManager(_PluginBase):
             resources = [normalize_resource(r) for r in stored]
             # 订阅勾选同步：新勾选的加入，取消勾选的订阅资源移除
             # （订阅读取失败时不同步，避免误移除）
-            if "managed_subs" in config and subs_ok:
+            if "managed_subs" in config and subs_ok \
+                    and not _is_new_manage_form(config):
                 checked = set(self._managed_subs)
                 resources = [r for r in resources
                              if r["source"] != "sub" or r["sub_id"] in checked]
@@ -197,49 +221,109 @@ class VarietyResourceManager(_PluginBase):
                     r["sites"] = info["sites"]
                     if not r["downloader"]:
                         r["downloader"] = info["downloader"]
-        synced = sync_managed_form(resources, subs, config) \
-            if subs_ok else None
-        resources = synced if synced is not None else \
-            apply_form_values(resources, config)
-        # 搜索/手动添加（保存时触发，添加后清空字段）
-        added = self._maybe_add_resource(config, resources)
+        if _is_new_manage_form(config):
+            # v1.5.2 表单：左列表即管理中资源，移除开关生效，
+            # 不再看旧 res_*_managed / managed_subs（防移除后复活）
+            resources = apply_manage_form(resources, config)
+        else:
+            synced = sync_managed_form(resources, subs, config) \
+                if subs_ok else None
+            resources = synced if synced is not None else \
+                apply_form_values(resources, config)
+        # 订阅下拉/TMDB 搜索添加（保存时触发，添加后清空字段）
+        added = self._maybe_add_resource(config, resources, subs)
         self._resources = resources
         self.save_data("managed_resources", resources)
-        if added:
-            self.update_config({**config, "add_keyword": "",
-                                "add_title": "", "add_tmdb_id": "",
-                                "add_year": ""})
+        cleaned = _cleaned_config(config, resources)
+        if added or cleaned != config:
+            self.update_config(cleaned)
 
-    def _maybe_add_resource(self, config: dict, resources: list) -> bool:
+    def _maybe_add_resource(self, config: dict, resources: list,
+                            subs: Optional[dict] = None) -> bool:
+        """保存时添加：订阅下拉 / TMDB 搜索（名字或 ID）/ 旧字段兼容。
+
+        返回 True 表示有添加字段被消费（调用方清空，防重复添加）。
+        """
+        add_sub = config.get("add_sub_id")
+        query = str(config.get("add_tmdb_query") or "").strip()
         keyword = (config.get("add_keyword") or "").strip()
         title = (config.get("add_title") or "").strip()
         tmdb_id = str(config.get("add_tmdb_id") or "").strip()
-        if not (keyword or title or tmdb_id):
+        if not (add_sub or query or keyword or title or tmdb_id):
             return False
         season = config.get("add_season") or 1
         found = None
-        if tmdb_id.isdigit():
-            found = {"tmdb_id": int(tmdb_id), "title": title or keyword,
-                     "year": str(config.get("add_year") or "")}
-        elif keyword:
-            hits = self._search_media(keyword)
+        if add_sub:
+            try:
+                sub_id = int(add_sub)
+            except (TypeError, ValueError):
+                sub_id = None
+            info = (subs or {}).get(sub_id) if sub_id else None
+            if info:
+                found = migrate_legacy([sub_id], None,
+                                       {sub_id: info})[0]
+            else:
+                logger.warning("综艺资源管理器：所选订阅不存在，未添加")
+                return True
+        elif query.isdigit():
+            hits = self._search_media(query)
+            hit = next((h for h in hits
+                        if h.get("tmdb_id") == int(query)), None)
+            found = hit or {"tmdb_id": int(query),
+                            "title": self._tmdb_title_by_id(int(query))
+                            or f"TMDB {query}", "year": ""}
+            if found["title"].startswith("TMDB "):
+                logger.warning(
+                    f"综艺资源管理器：TMDB {query} 标题未查到，"
+                    "请在资源面板填搜索词")
+        elif query or keyword:
+            hits = self._search_media(query or keyword)
             if hits:
                 found = hits[0]
             else:
-                logger.warning(f"综艺资源管理器：搜索「{keyword}」无结果，未添加")
-                return False
+                logger.warning(
+                    f"综艺资源管理器：搜索「{query or keyword}」"
+                    "无结果，未添加")
+                return True
+        elif tmdb_id.isdigit():
+            found = {"tmdb_id": int(tmdb_id), "title": title,
+                     "year": str(config.get("add_year") or "")}
         else:
             found = {"tmdb_id": None, "title": title,
                      "year": str(config.get("add_year") or "")}
         if not found.get("title"):
-            return False
-        res = normalize_resource({**found, "season": season})
+            return True
+        res = normalize_resource({**found, "season":
+                                  found.get("season") or season})
         if any(r["key"] == res["key"] for r in resources):
             logger.info(f"综艺资源管理器：{res['title']} 已在管理中")
             return True
         resources.append(res)
         logger.info(f"综艺资源管理器：已添加管理资源 {res['title']}")
         return True
+
+    def _tmdb_title_by_id(self, tmdb_id: int) -> str:
+        """按 TMDB ID 查剧名（防御式多入口），失败返回空。"""
+        try:
+            from app.modules.themoviedb.tmdbapi import TmdbApi
+            api = TmdbApi()
+            for name in ("get_tv_detail", "tv_detail", "get_detail"):
+                fn = getattr(api, name, None)
+                if not fn:
+                    continue
+                try:
+                    raw = fn(tmdb_id) or {}
+                except TypeError:
+                    raw = fn(tmdbid=tmdb_id) or {}
+                get = (lambda k: raw.get(k)) if isinstance(raw, dict) \
+                    else (lambda k: getattr(raw, k, None))
+                title = get("name") or get("title") or \
+                    get("original_name")
+                if title:
+                    return str(title)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：TMDB ID 查标题失败 {err}")
+        return ""
 
     def _search_media(self, keyword: str) -> list[dict]:
         """TMDB 剧集搜索（防御式多入口），返回 [{tmdb_id,title,year}]。"""
@@ -1167,7 +1251,8 @@ class VarietyResourceManager(_PluginBase):
             sub_items = []
         downloader_items = [{"title": f"{name}（MP 配置）", "value": name}
                             for name in self._mp_qb_configs()]
-        downloader_items.append({"title": "手动填写 qB 连接", "value": "__manual__"})
+        # v1.5.2：不再提供手动 qB 连接填写，只用 MP 下载器下拉
+        # （旧配置 downloader=__manual__ 时后端仍读已存 qb_* 兼容）
 
         def field(component, model, label, cols=12, md=6, **props):
             return {"component": "VCol", "props": {"cols": cols, "md": md},
@@ -1176,22 +1261,25 @@ class VarietyResourceManager(_PluginBase):
                                            **props}}]}
 
         basic = [
-            {"component": "VRow", "content": [
-                field("VSwitch", "enabled", "启用插件", cols=6, md=3),
-                field("VSwitch", "onlyonce", "立即运行一次", cols=6, md=3),
-                field("VTextField", "cron", "定时 Cron", md=6,
-                      hint="如 0 */6 * * * 表示每 6 小时运行一轮",
-                      **{"persistent-hint": True}),
+            {"component": "VRow", "props": {"class": "mt-2"}, "content": [
+                field("VSwitch", "enabled", "启用插件", cols=6, md=6),
+                field("VSwitch", "onlyonce", "立即运行一次",
+                      cols=6, md=6),
             ]},
             {"component": "VRow", "content": [
-                field("VSwitch", "download_when_s0_unavailable",
-                      "S0 不可用时仍下载", md=6,
-                      hint="TMDB Season 0 不可用时：开=先下载待确认，"
-                           "关=只记录不下载，S0 恢复后自动匹配下载",
+                field("VTextField", "cron", "定时 Cron", md=6,
+                      hint="如 0 */6 * * * 表示每 6 小时运行一轮",
                       **{"persistent-hint": True}),
                 field("VTextField", "search_budget_seconds",
                       "搜索预算（秒）", md=6, type="number",
                       hint="单资源一轮搜索的时间上限",
+                      **{"persistent-hint": True}),
+            ]},
+            {"component": "VRow", "content": [
+                field("VSwitch", "download_when_s0_unavailable",
+                      "S0 不可用时仍下载", md=12,
+                      hint="TMDB Season 0 不可用时：开=先下载待确认，"
+                           "关=只记录不下载，S0 恢复后自动匹配下载",
                       **{"persistent-hint": True}),
             ]},
             {"component": "VRow", "content": [
@@ -1225,40 +1313,25 @@ class VarietyResourceManager(_PluginBase):
                 field("VSwitch", "use_category", "设分类", cols=6, md=4),
                 field("VTextField", "category_name", "分类名", md=8),
             ]},
-            {"component": "VRow", "content": [
-                field("VTextField", "qb_host", "手动 qB 地址", md=6,
-                      hint="仅选「手动填写」时填，如 "
-                           "http://192.168.1.10:8080",
-                      **{"persistent-hint": True}),
-                field("VTextField", "qb_port", "端口", cols=6, md=3),
-                field("VSwitch", "qb_ssl", "HTTPS", cols=6, md=3),
-            ]},
-            {"component": "VRow", "content": [
-                field("VTextField", "qb_username", "用户名", cols=6, md=6),
-                field("VTextField", "qb_password", "密码", cols=6, md=6,
-                      type="password"),
-            ]},
         ]
 
-        # ---- 资源管理页签（v1.5.0 左右分栏，仿站点刷流）----
-        # 联动机制：左侧 VTabs（纵向列表）与右侧 VWindow 共用
-        # model=_selected_resource，点击左侧即切换右侧配置面板，
-        # 与外层基础/资源页签同一套已验证的 schema 联动方式；
-        # 顶部搜索框 VAutocomplete 同 model，搜到即跳转对应面板。
-        # 候选 = 全部当前订阅 + 手动资源，每项都有配置面板，
-        # 「纳入管理」开关决定是否纳入（不再有保存后才出现的卡片）。
+        # ---- 资源管理页签（v1.5.2 双搜索框 + 左列表右配置）----
+        # 顶部一行两个搜索框：左=当前订阅下拉（未纳入的订阅），
+        # 右=TMDB 搜索（输入剧名或 TMDB ID）；选中/输入后保存，
+        # 即加入下方左侧资源列表。MP 表单 schema 是静态生成、
+        # 无异步搜索事件，TMDB 框无法边输入边出下拉结果，
+        # 故用可自由输入的 VCombobox，保存时搜索添加首个结果
+        # （纯数字按 TMDB ID 添加）。左侧列表只放管理中资源
+        # （剧名+季+「移除管理」开关），点击切换右侧配置面板
+        # （VTabs/VWindow 共用 model=_selected_resource 联动）。
         defaults: dict[str, Any] = {}
         subs_by_id, _subs_ok = self._subs_by_id()
-        existing = {r["key"]: r for r in self._resources}
-        candidates: list[tuple[dict, bool]] = []  # (资源, 是否纳入)
-        for sub_id, info in subs_by_id.items():
-            key = resource_key(sub_id=sub_id)
-            res = existing.get(key) or migrate_legacy(
-                [sub_id], None, {sub_id: info})[0]
-            candidates.append((res, key in existing))
-        for res in self._resources:
-            if res["source"] != "sub":
-                candidates.append((res, True))
+        managed_keys = {r["key"] for r in self._resources}
+        sub_add_items = [
+            {"title": f"{info['title']} S{info['season'] or 1:02d}",
+             "value": sub_id}
+            for sub_id, info in subs_by_id.items()
+            if resource_key(sub_id=sub_id) not in managed_keys]
         preset_items = [{"title": w, "value": w} for w in KEYWORD_PRESETS]
 
         def span(text):
@@ -1271,58 +1344,44 @@ class VarietyResourceManager(_PluginBase):
             return {"component": "VChip", "props": props,
                     "content": [span(text)]}
 
-        search_items = [
-            {"title": f"{r['title']} S{r['season']:02d}"
-                      + ("（管理中）" if managed else ""),
-             "value": r["key"]}
-            for r, managed in candidates]
         manage = [
             {"component": "VCard", "props": {"variant": "outlined",
-             "class": "mb-3"}, "content": [
+             "class": "mb-3 mt-2"}, "content": [
                 {"component": "VCardText", "content": [
                     {"component": "VRow", "content": [
-                        field("VAutocomplete", "_selected_resource",
-                              "搜索订阅 / 资源",
-                              md=12, items=search_items, clearable=True,
-                              hint="选中即定位到下方该资源的配置",
+                        field("VAutocomplete", "add_sub_id",
+                              "从订阅添加", md=6, items=sub_add_items,
+                              clearable=True,
+                              hint="下拉选已订阅资源，保存后加入"
+                                   "下方资源列表",
+                              **{"persistent-hint": True,
+                                 "prepend-inner-icon": "mdi-magnify",
+                                 "no-data-text": "订阅已全部纳入管理"}),
+                        field("VCombobox", "add_tmdb_query",
+                              "TMDB 搜索添加", md=6, items=[],
+                              clearable=True,
+                              hint="输入剧名或 TMDB ID，保存后搜索"
+                                   "添加并加入下方资源列表",
                               **{"persistent-hint": True,
                                  "prepend-inner-icon": "mdi-magnify"}),
                     ]},
-                    {"component": "VRow", "content": [
-                        field("VTextField", "add_keyword",
-                              "TMDB 搜索添加", md=6,
-                              hint="保存时添加首个剧集结果",
-                              **{"persistent-hint": True}),
-                        field("VTextField", "add_title", "或直接填剧名",
-                              md=6),
-                    ]},
-                    {"component": "VRow", "content": [
-                        field("VTextField", "add_tmdb_id", "TMDB ID",
-                              cols=6, md=4),
-                        field("VTextField", "add_year", "年份",
-                              cols=6, md=4),
-                        field("VTextField", "add_season", "默认季",
-                              cols=6, md=4, type="number"),
-                    ]},
-                    {"component": "div",
-                     "props": {"class": "mt-2"},
+                    {"component": "div", "props": {"class": "mt-2"},
                      "content": [chip(
-                         f"管理中 {sum(1 for _, m in candidates if m)}"
-                         f" / {len(candidates)} 个资源", "primary")]},
+                         f"管理中 {len(self._resources)} 个资源",
+                         "primary")]},
                 ]},
              ]},
         ]
-        if not candidates:
+        if not self._resources:
             manage.append({"component": "VAlert", "props": {
-                "type": "warning", "variant": "tonal",
-                "text": "暂无当前电视剧订阅：可用上方 TMDB 搜索添加资源，"
-                        "保存后出现在左侧列表。"}})
+                "type": "info", "variant": "tonal",
+                "text": "尚未纳入管理资源：用上方订阅下拉或 TMDB "
+                        "搜索添加，保存后出现在下方列表。"}})
         else:
             left_tabs, right_items = [], []
-            for res, managed in candidates:
+            for res in self._resources:
                 key = res["key"]
                 prefix = f"res_{key}_"
-                defaults[prefix + "managed"] = managed
                 defaults[prefix + "enabled"] = res["enabled"]
                 defaults[prefix + "season"] = res["season"]
                 defaults[prefix + "keyword"] = res["keyword"]
@@ -1330,24 +1389,27 @@ class VarietyResourceManager(_PluginBase):
                 defaults[prefix + "exclude"] = res["exclude"]
                 defaults[prefix + "download_dir"] = res["download_dir"]
                 defaults[prefix + "library_dir"] = res["library_dir"]
-                defaults[prefix + "delete"] = False
+                defaults[prefix + "remove"] = False
                 src = "订阅" if res["source"] == "sub" else "手动添加"
-                status = ("管理中" if managed and res["enabled"]
-                          else "已停用" if managed else "未纳入")
-                status_color = ("success" if status == "管理中"
-                                else "warning" if status == "已停用"
-                                else None)
-                # 左侧只放状态点+剧名+季，规则细节全在右栏（v1.5.1）
+                status = "管理中" if res["enabled"] else "已停用"
+                status_color = "success" if res["enabled"] else "warning"
+                # 左侧只放剧名+季，旁边「移除管理」开关（保存生效），
+                # 不展示规则关键字，细节全在右栏
                 left_tabs.append({
                     "component": "VTab",
                     "props": {"value": key, "class": "text-left"},
                     "content": [{"component": "div",
-                                 "props": {"class": "text-left py-1"},
+                                 "props": {"class": "d-flex align-center "
+                                                    "justify-space-between "
+                                                    "w-100 py-1"},
                                  "content": [
-                        {"component": "div", "content": [
-                            span("● " if managed else "○ "),
-                            span(f"{res['title']} "
-                                 f"S{res['season']:02d}")]},
+                        span(f"{'●' if res['enabled'] else '○'} "
+                             f"{res['title']} S{res['season']:02d}"),
+                        {"component": "VSwitch",
+                         "props": {"model": prefix + "remove",
+                                   "label": "移除管理",
+                                   "density": "compact",
+                                   "hide-details": True}},
                     ]}]})
                 title = res["title"] + (
                     f" ({res['year']})" if res["year"] else "")
@@ -1357,36 +1419,6 @@ class VarietyResourceManager(_PluginBase):
                           chip(src)]
                 if res["tmdb_id"]:
                     header.append(chip(f"TMDB {res['tmdb_id']}"))
-                summary = [
-                    {"component": "div", "content": [
-                        span(f"运行状态：{status} · 默认季 "
-                             f"S{res['season']:02d} · 包含关键字 "
-                             f"{'、'.join(res['include']) or '（全收）'}"
-                             + (f" · 排除 {'、'.join(res['exclude'])}"
-                                if res["exclude"] else ""))]},
-                ]
-                toggles = [
-                    field("VSwitch", prefix + "managed",
-                          "纳入管理", cols=6, md=4,
-                          hint="关=移出管理", **{"persistent-hint": True}),
-                    field("VSwitch", prefix + "enabled", "启用",
-                          cols=6, md=4),
-                ]
-                if res["source"] != "sub":
-                    toggles.append(field(
-                        "VSwitch", prefix + "delete",
-                        "移除管理", cols=6, md=4,
-                        hint="保存生效", **{"persistent-hint": True}))
-                toggles_row2 = [
-                    field("VTextField", prefix + "season",
-                          "默认季", cols=6, md=4, type="number",
-                          hint="搜索与期号映射用的季",
-                          **{"persistent-hint": True}),
-                    field("VTextField", prefix + "keyword",
-                          "搜索词", cols=12, md=8,
-                          hint="空=用剧名搜索",
-                          **{"persistent-hint": True}),
-                ]
                 right_items.append({
                     "component": "VWindowItem", "props": {"value": key},
                     "content": [{"component": "VCard",
@@ -1394,10 +1426,21 @@ class VarietyResourceManager(_PluginBase):
                                  "content": [
                         {"component": "VCardTitle", "content": header},
                         {"component": "VCardText", "content": [
-                            *summary,
-                            {"component": "VRow", "content": toggles},
-                            {"component": "VRow",
-                             "content": toggles_row2},
+                            {"component": "VRow", "content": [
+                                field("VSwitch", prefix + "enabled",
+                                      "启用", cols=6, md=4),
+                                field("VTextField", prefix + "season",
+                                      "默认季", cols=6, md=4,
+                                      type="number",
+                                      hint="搜索与期号映射用的季",
+                                      **{"persistent-hint": True}),
+                            ]},
+                            {"component": "VRow", "content": [
+                                field("VTextField", prefix + "keyword",
+                                      "搜索词", md=12,
+                                      hint="空=用剧名搜索",
+                                      **{"persistent-hint": True}),
+                            ]},
                             {"component": "VRow", "content": [
                                 field("VCombobox", prefix + "include",
                                       "包含关键字", md=6,
@@ -1426,17 +1469,14 @@ class VarietyResourceManager(_PluginBase):
                             ]},
                         ]},
                     ]}]})
-            first_key = next(
-                (r["key"] for r, m in candidates if m),
-                candidates[0][0]["key"])
-            defaults["_selected_resource"] = first_key
+            defaults["_selected_resource"] = self._resources[0]["key"]
             manage.append({"component": "VRow", "content": [
                 {"component": "VCol", "props": {"cols": 12, "md": 4},
                  "content": [{"component": "VCard",
                               "props": {"variant": "outlined"},
                               "content": [
                     {"component": "VCardTitle", "content": [
-                        span(f"资源列表（{len(candidates)}）")]},
+                        span(f"资源列表（{len(self._resources)}）")]},
                     {"component": "VTabs",
                      "props": {"model": "_selected_resource",
                                "direction": "vertical",
@@ -1449,18 +1489,27 @@ class VarietyResourceManager(_PluginBase):
                               "content": right_items}]},
             ]})
 
+        # 页签头 sticky 固定，滚动只滚下方内容（v1.5.2）；
+        # 内容区加顶部内边距，避免首行浮动标签被页签栏遮挡
         form = [{"component": "VForm", "content": [
+            {"component": "div",
+             "props": {"style": "position: sticky; top: 0; z-index: 10; "
+                                "background: rgb(var(--v-theme-surface));",
+                       "class": "pb-1"},
+             "content": [
             {"component": "VTabs", "props": {"model": "_tab"}, "content": [
                 {"component": "VTab", "props": {"value": "basic"},
                  "content": [{"component": "span", "text": "基础配置"}]},
                 {"component": "VTab", "props": {"value": "manage"},
                  "content": [{"component": "span",
                               "text": f"资源管理（{len(self._resources)}）"}]},
-            ]},
+            ]}]},
             {"component": "VWindow", "props": {"model": "_tab"}, "content": [
-                {"component": "VWindowItem", "props": {"value": "basic"},
+                {"component": "VWindowItem",
+                 "props": {"value": "basic", "class": "pt-3"},
                  "content": basic},
-                {"component": "VWindowItem", "props": {"value": "manage"},
+                {"component": "VWindowItem",
+                 "props": {"value": "manage", "class": "pt-3"},
                  "content": manage},
             ]},
         ]}]
@@ -1477,7 +1526,8 @@ class VarietyResourceManager(_PluginBase):
             "managed_subs": [r["sub_id"] for r in self._resources
                              if r["source"] == "sub"],
             "add_keyword": "", "add_title": "", "add_tmdb_id": "",
-            "add_year": "", "add_season": 1})
+            "add_year": "", "add_season": 1,
+            "add_sub_id": None, "add_tmdb_query": ""})
         return form, defaults
 
     def get_page(self) -> list[dict]:
