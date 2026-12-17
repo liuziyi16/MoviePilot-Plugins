@@ -37,29 +37,29 @@ from .qb import QbClient, magnet_hash, validate_torrent_bytes
 
 
 def _is_new_manage_form(config: dict) -> bool:
-    """v1.5.2 资源管理表单标记：双搜索框字段存在即新表单。"""
+    """v1.5.2 资源管理表单标记：双搜索框字段存在即新表单。
+
+    v1.8.0 起配置页不再有添加字段，资源全部由数据页 API 管理；
+    保留此函数仅为识别/清理历史配置里遗留的一次性字段。
+    """
     return "add_sub_id" in config or "add_tmdb_query" in config
 
 
 def _cleaned_config(config: dict, resources: list) -> dict:
     """清掉一次性/旧表单字段，防移除的资源被旧开关复活。
 
-    add_* 添加字段用完即清；res_*_managed/_delete/_remove 为
-    一次性开关，处理完即清；managed_subs 同步为当前订阅资源。
+    v1.8.0：配置页只剩基础设置，资源管理全在数据页 API 完成。
+    所有 res_* 资源字段、add_* 添加字段、managed_subs 一律从配置里
+    剔除（数据存于 managed_resources），避免历史上勾选过的订阅在
+    用户仅修改基础设置保存后被旧快照复活。
     """
     cleaned = {k: v for k, v in config.items()
-               if not (k.startswith("res_") and k.endswith(
-                   ("_managed", "_delete", "_remove")))}
+               if not k.startswith("res_")}
     for key in ("_dl_check_pending", "_add_sub_pending",
-                "_add_tmdb_pending"):
+                "_add_tmdb_pending", "managed_subs", "rules_text",
+                "add_keyword", "add_title", "add_tmdb_id", "add_year",
+                "add_sub_id", "add_tmdb_query", "add_season"):
         cleaned.pop(key, None)
-    for key in ("add_keyword", "add_title", "add_tmdb_id", "add_year",
-                "add_sub_id", "add_tmdb_query"):
-        if cleaned.get(key):
-            cleaned[key] = ""
-    if _is_new_manage_form(config):
-        cleaned["managed_subs"] = [r["sub_id"] for r in resources
-                                   if r["source"] == "sub"]
     return cleaned
 
 
@@ -67,7 +67,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.7.0"
+    plugin_version = "1.8.0"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -140,10 +140,13 @@ class VarietyResourceManager(_PluginBase):
         self._emby_api_key = (config.get("emby_api_key") or "").strip()
         self._qb_ssl = bool(config.get("qb_ssl"))
         self._season_dir_fmt = config.get("season_dir_fmt") or "Season {season}"
-        # M8：非法季目录格式回退默认，不在整理时抛错/穿越
-        if safe_season_dir(self._season_dir_fmt, 0) != \
-                self._season_dir_fmt.format(season=0) \
-                if "{season}" in self._season_dir_fmt else False:
+        # M8：非法季目录格式回退默认，不在整理时抛错/穿越。
+        # safe_season_dir 对非法格式（含 ../、路径分隔、多个/无占位符的
+        # 危险写法）会回退为 "Season 0"；用它与期望的干净格式比较即可，
+        # 不再依赖易误读的三元表达式运算符优先级。
+        if "{season}" not in self._season_dir_fmt or \
+                safe_season_dir(self._season_dir_fmt, 0) != \
+                self._season_dir_fmt.format(season=0).strip(" ."):
             logger.warning("综艺资源管理器：季目录格式非法，已回退 Season {season}")
             self._season_dir_fmt = "Season {season}"
         self._download_when_s0_unavailable = bool(
@@ -204,9 +207,19 @@ class VarietyResourceManager(_PluginBase):
         return result, True
 
     def _load_resources(self, config: dict) -> None:
-        """加载/迁移/回写纳入管理资源，持久化到插件数据。"""
+        """加载纳入管理资源，持久化到插件数据（v1.8.0 单一数据源）。
+
+        资源只由数据页 API（/resources/add|update|delete）维护，权威数据
+        存于 get_data("managed_resources")。配置页仅基础设置，不含任何
+        资源字段。老版本遗留的 managed_subs / res_* / add_* 字段只在
+        升级首次加载时迁移一次，随后由 _cleaned_config 从配置里永久清除，
+        避免用户修改基础设置保存时被旧快照复活/误删。
+        """
         stored = self.get_data("managed_resources")
         subs, subs_ok = self._subs_by_id()
+        # 是否携带老表单字段（一次性迁移信号）
+        legacy_form = ("managed_subs" in config or _is_new_manage_form(config)
+                       or any(k.startswith("res_") for k in config))
         if stored is None:
             if not subs_ok:
                 # M3：订阅读取失败时不迁移不落盘，下次 init 重试
@@ -218,50 +231,33 @@ class VarietyResourceManager(_PluginBase):
                                        config.get("rules_text"), subs)
         else:
             resources = [normalize_resource(r) for r in stored]
-            # 订阅勾选同步：新勾选的加入，取消勾选的订阅资源移除
-            # （订阅读取失败时不同步，避免误移除）
-            if "managed_subs" in config and subs_ok \
-                    and not _is_new_manage_form(config):
-                checked = set(self._managed_subs)
-                resources = [r for r in resources
-                             if r["source"] != "sub" or r["sub_id"] in checked]
-                have = {r["sub_id"] for r in resources if r["source"] == "sub"}
-                for sub_id in checked - have:
-                    if sub_id in subs:
-                        resources += migrate_legacy([sub_id], None,
-                                                    {sub_id: subs[sub_id]})
-            # 刷新订阅源资源的标题/季/tmdb（保留用户规则）
-            for r in resources:
-                if r["source"] == "sub" and r["sub_id"] in subs:
-                    info = subs[r["sub_id"]]
-                    r["title"] = info["title"] or r["title"]
-                    r["year"] = info["year"] or r["year"]
-                    r["tmdb_id"] = info["tmdb_id"] or r["tmdb_id"]
-                    r["sites"] = info["sites"]
-                    if not r["downloader"]:
-                        r["downloader"] = info["downloader"]
-        if _is_new_manage_form(config):
-            # v1.5.2 表单：左列表即管理中资源，移除开关生效，
-            # 不再看旧 res_*_managed / managed_subs（防移除后复活）
-            resources = apply_manage_form(resources, config)
-        else:
-            synced = sync_managed_form(resources, subs, config) \
-                if subs_ok else None
-            resources = synced if synced is not None else \
-                apply_form_values(resources, config)
-        # 订阅下拉/TMDB 搜索添加（保存时触发，添加后清空字段）
-        added = self._maybe_add_resource(config, resources, subs)
-        # v1.5.3：旧全局整理入库根目录一次性迁移到每资源
-        # （只填空缺，迁移标记防用户清空后又被回填）
-        if self._library_dir and not self.get_data("library_dir_migrated"):
-            for r in resources:
-                if not r.get("library_dir"):
-                    r["library_dir"] = self._library_dir
-            self.save_data("library_dir_migrated", True)
+            # v1.8.0：管理资源由数据页 API 维护；老字段仅一次性回写
+            if legacy_form:
+                if _is_new_manage_form(config):
+                    resources = apply_manage_form(resources, config)
+                else:
+                    synced = sync_managed_form(resources, subs, config) \
+                        if subs_ok else None
+                    resources = synced if synced is not None else \
+                        apply_form_values(resources, config)
+                self._maybe_add_resource(config, resources, subs)
+        # 刷新订阅源资源的标题/季/tmdb（保留用户规则）
+        for r in resources:
+            if r["source"] == "sub" and r["sub_id"] in subs:
+                info = subs[r["sub_id"]]
+                r["title"] = info["title"] or r["title"]
+                r["year"] = info["year"] or r["year"]
+                r["tmdb_id"] = info["tmdb_id"] or r["tmdb_id"]
+                r["sites"] = info["sites"]
+                if not r["downloader"]:
+                    r["downloader"] = info["downloader"]
+        # v1.8.0：入库根目录以配置页全局项为准，不再把全局值复制进每个资源。
+        # 旧版本复制过的 library_dir 仅作为全局值为空时的兼容回退，
+        # 否则用户改了全局目录后会被资源里的旧副本盖掉。
         self._resources = resources
         self.save_data("managed_resources", resources)
         cleaned = _cleaned_config(config, resources)
-        if added or cleaned != config:
+        if cleaned != config or stored is None:
             self.update_config(cleaned)
 
     def _maybe_add_resource(self, config: dict, resources: list,
@@ -1194,9 +1190,12 @@ class VarietyResourceManager(_PluginBase):
             if episode is None:
                 unresolved.append(name)
                 continue
+            # v1.8.0：全局入库根目录优先；记录/资源上的旧值仅作兼容回退，
+            # 防止历史快照盖住用户在设置页改过的新目录。
             dst = build_target_path(
-                record.get("library_dir")
-                or (res or {}).get("library_dir") or self._library_dir,
+                self._library_dir
+                or record.get("library_dir")
+                or (res or {}).get("library_dir"),
                 record["show"], record["year"], 0,
                 episode.episode_number, episode.name,
                 src.suffix, self._season_dir_fmt)
@@ -1328,9 +1327,9 @@ class VarietyResourceManager(_PluginBase):
         record["s0_episode"] = s0_episode
         record["ep_title"] = ep_title or record.get("ep_title") or f"第{record.get('period')}期{record.get('extra_type') or ''}"
         record.pop("page_url", None)
-        # H8：无 hash 时标记待重新搜索下载，下一轮搜索命中即下载
+        # H8：无 hash 的手动映射记录保持 matched_manual，
+        # 由 should_retry() 依据「状态 + 无 hash」判定下一轮重新搜索下载。
         record["status"] = "downloading" if record.get("hash") else "matched_manual"
-        record["needs_redownload"] = not record.get("hash")
         record["retry_count"] = 0
         record["last_attempt"] = 0
         pending = [p for p in pending if p["key"] != key]
@@ -1381,7 +1380,7 @@ class VarietyResourceManager(_PluginBase):
                     "message": "已在管理中或未找到该资源", "data": None}
         return {"success": True,
                 "message": f"已添加 {added[0]['title']} 到资源列表"
-                           "（保存或重开配置页刷新列表）",
+                           "（页面自动刷新）",
                 "data": added[0]}
 
     def api_update_resource(self, key: str, enabled: Optional[bool] = None,
@@ -1438,23 +1437,35 @@ class VarietyResourceManager(_PluginBase):
         if resource:
             events = [e for e in events
                       if e.get("resource_key") == resource]
-        limit = max(1, min(int(limit or 100), 500))  # M11 上限
+        try:
+            limit = int(limit or 100)
+        except (TypeError, ValueError):
+            limit = 100
+        limit = max(1, min(limit, 500))  # M11 上限
         return {"success": True, "message": "",
                 "data": list(reversed(events[-limit:]))}
 
     # ---------- 配置页 / 详情页 ----------
     def get_form(self) -> tuple[list[dict], dict[str, Any]]:
-        """基础配置（v1.7.0 资源管理搬到查看数据页，点击即生效）。"""
+        """基础配置（v1.8.0 起只保留全局基础设置）。
+
+        框架分层：
+        - 本页：启用、定时、全局下载/入库/第二链接目录、下载器、标签分类、
+          刮削/Emby、S0 可用性、季目录格式、搜索预算等「全局基础设施」。
+        - 查看数据页：纳入哪些资源、每个资源的规则（季/包含排除关键字/
+          启停/移除），以及按规则从 TMDB 查到的每集下载入库情况。
+        资源与个性化规则全部由数据页 API 维护，点击即保存生效。
+        """
         _dl_check = check_path(self._download_dir)
+        _lib_check = check_path(self._library_dir)
         downloader_items = [{"title": f"{name}（MP 配置）", "value": name}
                             for name in self._mp_qb_configs()]
-        # v1.5.5：MP 已配置的 Emby 服务器，供刷新下拉选择
         try:
             emby_items = list(self._mp_emby_configs().keys())
         except Exception:  # noqa: BLE001
             emby_items = []
-        # v1.5.2：不再提供手动 qB 连接填写，只用 MP 下载器下拉
-        # （旧配置 downloader=__manual__ 时后端仍读已存 qb_* 兼容）
+        # 旧配置 downloader=__manual__ 时后端仍读已存 qb_* 兼容，
+        # 但表单不再暴露手动 qB 连接填写。
 
         def field(component, model, label, cols=12, md=6, **props):
             return {"component": "VCol", "props": {"cols": cols, "md": md},
@@ -1462,24 +1473,24 @@ class VarietyResourceManager(_PluginBase):
                                  "props": {"model": model, "label": label,
                                            **props}}]}
 
+        def check_alert(pending_model, result, prefix):
+            return {"component": "VAlert", "props": {
+                "type": ("success" if result["ok"] else "warning"),
+                "variant": "tonal", "class": "mb-3",
+                "text": "{{ " + pending_model + " ? "
+                        "'已记录检测请求：保存后此处刷新为新目录检测结果' "
+                        ": '" + prefix + result["message"] + "' }}"}}
+
         basic = [
+            {"component": "VAlert", "props": {
+                "type": "info", "variant": "tonal", "class": "mb-3",
+                "text": "此处仅设置全局基础项。要管理综艺资源与每个资源的"
+                        "规则（默认季、包含/排除关键字、启停、移除），"
+                        "并查看 TMDB 每集下载入库情况，请到「查看数据」页。"}},
             {"component": "VRow", "props": {"class": "mt-2"}, "content": [
                 field("VSwitch", "enabled", "启用插件", cols=6, md=6),
                 field("VSwitch", "onlyonce", "立即运行一次",
                       cols=6, md=6),
-            ]},
-            {"component": "VRow", "content": [
-                field("VSwitch", "scrape_after_organize", "入库后精准刮削", md=6,
-                      hint="入库后调 MP 内核写精确 TMDB nfo（跳过已有 TMDB nfo）",
-                      **{"persistent-hint": True}),
-            ]},
-            {"component": "VRow", "content": [
-                field("VSelect", "emby_server", "刷新用 Emby 服务器", md=12,
-                      items=[{"title": f"{n}（MP 配置）", "value": n}
-                             for n in emby_items],
-                      clearable=True,
-                      hint="从 MP 已配置的 Emby 里选；留空则只刮削不刷新",
-                      **{"persistent-hint": True}),
             ]},
             {"component": "VRow", "content": [
                 field("VTextField", "cron", "定时 Cron", md=6,
@@ -1491,23 +1502,12 @@ class VarietyResourceManager(_PluginBase):
                       **{"persistent-hint": True}),
             ]},
             {"component": "VRow", "content": [
-                field("VSwitch", "download_when_s0_unavailable",
-                      "S0 不可用时仍下载", md=12,
-                      hint="TMDB Season 0 不可用时：开=先下载待确认，"
-                           "关=只记录不下载，S0 恢复后自动匹配下载",
-                      **{"persistent-hint": True}),
-            ]},
-            {"component": "VRow", "content": [
                 field("VTextField", "download_dir", "插件下载目录", md=9,
-                      hint="必须在 MP 监控整理目录之外，避免被整理管线误刮削",
+                      hint="必须在 MP 监控整理目录之外，避免被整理管线误刮削；"
+                           "每剧自动建同名子目录",
                       **{"persistent-hint": True}),
-                # v1.6.0 按钮写法（查 MP 前端 FormRender 源码确认）：
-                # ① 标签必须放节点 text，props.text 会被渲染器生成的
-                #    空默认插槽盖掉，按钮只剩空框；
-                # ② onclick 只认字符串函数，对象型 {method,params}
-                #    被渲染器直接丢弃，点击毫无反应。故按钮只改
-                #    model 标记给即时反馈，真正动作保存时执行
-                #    （检测结果保存后在下方刷新显示）。
+                # v1.6.0 按钮写法（FormRender 源码确认）：标签放节点 text，
+                # onclick 用字符串函数只改 model 标记，保存时执行真实动作。
                 {"component": "VCol", "props": {"cols": 12, "md": 3},
                  "content": [{"component": "VBtn",
                               "text": "检测目录",
@@ -1519,25 +1519,39 @@ class VarietyResourceManager(_PluginBase):
                                       "function(e) { "
                                       "model._dl_check_pending = true; }"}}]},
             ]},
-            {"component": "VAlert", "props": {
-                "type": ("success" if _dl_check["ok"] else "warning"),
-                "variant": "tonal", "class": "mb-3",
-                "text": "{{ _dl_check_pending ? "
-                        "'已记录检测请求：保存后此处刷新为新目录的检测结果' "
-                        ": '下载目录检测：" + _dl_check["message"] + "' }}"}},
+            check_alert("_dl_check_pending", _dl_check, "下载目录检测："),
             {"component": "VRow", "content": [
-                field("VTextField", "second_link_dir", "第二硬链接目录",
+                field("VTextField", "library_dir", "整理入库根目录", md=12,
+                      hint="全局入库根目录；每剧在其下自动建「剧名 (年)/Season 0」",
+                      **{"persistent-hint": True}),
+            ]},
+            {"component": "VRow", "content": [
+                field("VTextField", "second_link_dir", "第二硬链接目录", md=6,
                       hint="可选，如 115 上传监控目录，留空不链",
                       **{"persistent-hint": True}),
-                field("VSelect", "downloader", "qB 下载器",
+                field("VSelect", "downloader", "qB 下载器", md=6,
                       items=downloader_items, clearable=True,
-                      hint="直连 Web API；空=用资源的下载器，"
-                           "复用 MP 配置凭据",
+                      hint="直连 Web API；复用 MP 配置凭据",
                       **{"persistent-hint": True}),
             ]},
             {"component": "VRow", "content": [
                 field("VTextField", "season_dir_fmt", "季目录格式", md=6,
                       hint="默认 Season {season}",
+                      **{"persistent-hint": True}),
+                field("VSwitch", "download_when_s0_unavailable",
+                      "S0 不可用时仍下载", md=6,
+                      hint="关=只记录待确认，S0 恢复后自动下载",
+                      **{"persistent-hint": True}),
+            ]},
+            {"component": "VRow", "content": [
+                field("VSwitch", "scrape_after_organize", "入库后精准刮削", md=6,
+                      hint="入库后调 MP 内核写精确 TMDB nfo",
+                      **{"persistent-hint": True}),
+                field("VSelect", "emby_server", "刷新用 Emby 服务器", md=6,
+                      items=[{"title": f"{n}（MP 配置）", "value": n}
+                             for n in emby_items],
+                      clearable=True,
+                      hint="留空则只刮削不刷新",
                       **{"persistent-hint": True}),
             ]},
             {"component": "VRow", "content": [
@@ -1550,60 +1564,8 @@ class VarietyResourceManager(_PluginBase):
             ]},
         ]
 
-        # ---- v1.7.0 资源管理搬到「查看数据」页 ----
-        # MP 前端源码确认：PageRender 节点 events.click=
-        # {api, method, params} 可即时调插件 API 并自动刷新
-        # 页面（params 为服务端静态值）；但 PageRender 不做
-        # model 绑定，自由文本输入无法传回。故添加（订阅）/
-        # 移除/启用/默认季/关键字预设切换在数据页点击即生效；
-        # 自由文本（TMDB 搜索添加、搜索词、目录）留在此处。
-        defaults: dict[str, Any] = {}
-        basic.append({"component": "VAlert", "props": {
-            "type": "info", "variant": "tonal", "class": "mb-3",
-            "text": "资源管理已搬到「查看数据」页：从订阅添加、"
-                    "× 移除、启用/停用、默认季、关键字切换点击"
-                    "即生效，无需保存。此处只留基础配置与自由"
-                    "文本项（TMDB 搜索添加、每资源搜索词/目录）。"}})
-        basic.append({"component": "VRow", "content": [
-            field("VCombobox", "add_tmdb_query", "TMDB 搜索添加",
-                  md=12, items=[], clearable=True,
-                  hint="输入剧名或 TMDB ID，保存后加入资源列表"
-                       "（数据页无文本输入通道，故留在此处）",
-                  **{"persistent-hint": True,
-                     "prepend-inner-icon": "mdi-magnify"}),
-        ]})
-        for res in self._resources:
-            prefix = f"res_{res['key']}_"
-            defaults[prefix + "keyword"] = res["keyword"]
-            defaults[prefix + "download_dir"] = res["download_dir"]
-            defaults[prefix + "library_dir"] = res["library_dir"]
-            basic.append({"component": "VCard", "props": {
-                "variant": "outlined", "class": "mb-3"}, "content": [
-                {"component": "VCardTitle", "content": [
-                    {"component": "span",
-                     "text": f"{res['title']} · 文本配置"}]},
-                {"component": "VCardText", "content": [
-                    {"component": "VRow", "content": [
-                        field("VTextField", prefix + "keyword",
-                              "搜索词", md=12,
-                              hint="空=用剧名搜索",
-                              **{"persistent-hint": True}),
-                    ]},
-                    {"component": "VRow", "content": [
-                        field("VTextField", prefix + "download_dir",
-                              "下载目录覆盖", md=6,
-                              hint="可选，空=全局下载目录",
-                              **{"persistent-hint": True}),
-                        field("VTextField", prefix + "library_dir",
-                              "整理入库根目录", md=6,
-                              hint="该资源的入库根目录，"
-                                   "如 /video/mpv2links/tv/综艺",
-                              **{"persistent-hint": True}),
-                    ]},
-                ]},
-            ]})
         form = [{"component": "VForm", "content": basic}]
-        defaults.update({
+        defaults: dict[str, Any] = {
             "enabled": False, "onlyonce": False,
             "cron": "0 */6 * * *", "download_dir": "", "library_dir": "",
             "second_link_dir": "", "downloader": "", "use_tag": True,
@@ -1613,13 +1575,10 @@ class VarietyResourceManager(_PluginBase):
             "season_dir_fmt": "Season {season}",
             "download_when_s0_unavailable": False,
             "search_budget_seconds": 180,
-            "managed_subs": [r["sub_id"] for r in self._resources
-                             if r["source"] == "sub"],
-            "add_keyword": "", "add_title": "", "add_tmdb_id": "",
-            "add_year": "", "add_season": 1,
-            "add_sub_id": None, "add_tmdb_query": "",
             "scrape_after_organize": True, "emby_server": "",
-            "_dl_check_pending": False})
+            "emby_url": "", "emby_api_key": "",
+            "_dl_check_pending": False,
+        }
         return form, defaults
 
     def get_page(self) -> list[dict]:
@@ -1785,8 +1744,8 @@ class VarietyResourceManager(_PluginBase):
 
         if not self._resources:
             files_tab = [alert(
-                "尚未纳入管理资源：用上方「从订阅添加」点击添加，"
-                "或到配置页用 TMDB 搜索添加。", "warning")]
+                "尚未纳入管理资源：请在上方「一、资源配置规则」里"
+                "从当前订阅点击「添加」。", "warning")]
         else:
             res_panels = []
             for res in self._resources:
@@ -1957,8 +1916,9 @@ class VarietyResourceManager(_PluginBase):
         # PageRender events.click={api,method,params}：点击调
         # 插件 API 后宿主自动重新拉取本页（handleAction），
         # params 为服务端静态值，故每按钮参数在此算好。
-        # 自由文本（TMDB 搜索/搜索词/目录）PageRender 无
-        # model 通道，留在配置页基础配置。
+        # v1.8.0 全按钮化：所有资源规则（增删、启停、季、关键字）
+        # 都是点击调 API 即保存生效。自由文本已从插件中移除：
+        # 搜索词默认用剧名，入库/下载目录为配置页全局项，剧名子目录自动建。
         def api_btn(text, path, params, color="primary",
                     variant="tonal", size="small"):
             return {"component": "VBtn", "text": text,
@@ -1987,16 +1947,15 @@ class VarietyResourceManager(_PluginBase):
                      variant="flat")]},
             ]})
         manage_body = [
-            div([span("从订阅添加（点击即加入下方资源列表）")],
+            alert("各资源配置规则点击即保存生效，下一轮运行按新规则执行。"
+                  "搜索词默认用剧名；下载/入库目录在「设置」页全局配置，"
+                  "每剧自动建同名子目录。", "info"),
+            div([span("① 从订阅添加（点击即加入下方资源列表）")],
                 "text-subtitle-2 mb-1"),
         ]
         manage_body += add_rows or [div(
             [span("当前订阅已全部纳入管理。")],
             "text-caption text-medium-emphasis")]
-        manage_body.append(div(
-            [span("TMDB 名字/ID 搜索添加、每资源搜索词与目录"
-                  "为自由文本，请到配置页基础配置填写保存。")],
-            "text-caption text-medium-emphasis mt-2"))
 
         def kw_toggle_row(res, field_name, label, color):
             cur = list(res[field_name])
@@ -2010,7 +1969,7 @@ class VarietyResourceManager(_PluginBase):
                      field_name: ",".join(new)},
                     color=color if on else None,
                     variant="flat" if on else "outlined"))
-            return [div([span(f"{label}（点击切换，✓=已选）")],
+            return [div([span(f"{label}（点击切换，✓=已选；全不选=全收/不排除）")],
                         "text-caption text-medium-emphasis mt-2"),
                     div(btns)]
 
@@ -2043,12 +2002,6 @@ class VarietyResourceManager(_PluginBase):
                                   "success")
             body += kw_toggle_row(res, "exclude", "排除关键字",
                                   "error")
-            body.append(div([span(
-                f"搜索词：{res['keyword'] or '（空，用剧名）'}　"
-                f"入库根目录：{res['library_dir'] or '（未填）'}　"
-                f"下载覆盖：{res['download_dir'] or '（全局）'}"
-                "（文本项在配置页改）")],
-                "text-caption text-medium-emphasis mt-2"))
             res_manage_panels.append({
                 "component": "VExpansionPanel",
                 "props": {"value": "manage_" + res["key"]},
@@ -2064,14 +2017,18 @@ class VarietyResourceManager(_PluginBase):
                      "content": body}]})
         if res_manage_panels:
             manage_body.append(div(
-                [span(f"资源列表（{len(self._resources)}），"
-                      "点资源展开配置，按钮点击即生效")],
+                [span(f"② 资源列表（{len(self._resources)}），"
+                      "点资源展开规则，按钮点击即保存生效")],
                 "text-subtitle-2 mt-3 mb-2"))
             manage_body.append(
                 {"component": "VExpansionPanels",
                  "props": {"variant": "accordion"},
                  "content": res_manage_panels})
-        manage_card = card([span("资源管理")], manage_body)
+        manage_card = card([span("一、资源配置规则（点击即保存生效）")],
+                           manage_body)
 
-        return [overview, manage_card,
-                card([span("文件统计")], files_tab, cls="")]
+        # 文件统计页：按上面规则到 TMDB Season 0 查对应资源，
+        # 展示每集的下载 / 入库情况。
+        files_card = card(
+            [span("二、TMDB 资源 · 每集下载与入库情况")], files_tab, cls="")
+        return [overview, manage_card, files_card]

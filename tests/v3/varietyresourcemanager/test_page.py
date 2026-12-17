@@ -96,7 +96,8 @@ def test_get_page_left_right_layout_and_empty_state():
     }
     page = plugin.get_page()
     text = json.dumps(page, ensure_ascii=False)
-    for needle in ("文件统计", "记录总数", "下载：已下载", "入库：已入库", "下载：未下载",
+    for needle in ("一、资源配置规则", "二、TMDB 资源", "每集下载与入库情况",
+                   "记录总数", "下载：已下载", "入库：已入库", "下载：未下载",
                    "资源列表（2）", "S00E189", "入库进度", "管理中资源",
                    # 集列表：规则过滤后 189/190/192，192 未获取，
                    # 纯享与往季不出现
@@ -129,7 +130,7 @@ def test_get_page_left_right_layout_and_empty_state():
                for a, prm in apis)  # × 移除即时
     assert any(a.endswith("/resources/update") and '"enabled": false'
                in prm for a, prm in apis)  # 停用即时
-    assert "资源管理" in text and "从订阅添加" in text
+    assert "资源配置规则" in text and "从订阅添加" in text
     assert "默认季 = 搜索与期号映射用的季" in text
     assert not any(n.get("component") in ("VTabs", "VWindow")
                    for n in nodes)
@@ -142,47 +143,8 @@ def test_get_page_left_right_layout_and_empty_state():
         plugin.get_page(), ensure_ascii=False)
 
 
-def test_get_form_layout_widened_and_left_list_minimal():
-    mod = _load_plugin()
-    from varietyresourcemanager.core import normalize_resource
-    plugin = mod.VarietyResourceManager()
-    plugin._resources = [normalize_resource({
-        "key": "sub35", "title": "现在就出发", "season": 4,
-        "source": "sub", "sub_id": 35, "tmdb_id": 231620,
-        "include": ["加更"], "exclude": ["纯享"]})]
-    plugin._data = {}
-    form, _defaults = plugin.get_form()
-    text = json.dumps(form, ensure_ascii=False)
-    # 窄框长标签已缩短/移入 hint
-    for gone in ("默认 TMDB 季（搜索/期号映射）", "搜索词（空=剧名）",
-                 "TMDB 搜索添加（保存时添加首个剧集结果）",
-                 "订阅 · S04 · 加更"):
-        assert gone not in text, gone
-    for needle in ("定时 Cron", "文本配置"):
-        assert needle in text, needle
-    # 年份/默认季不再 md=1 窄框
-    nodes = list(_walk(form))
-    narrow = [n for n in nodes if n.get("component") == "VCol"
-              and n.get("props", {}).get("md") == 1]
-    assert not narrow
-
-
-def test_version_consistent_everywhere():
-    # v1.5.2：plugin_version / package / entry 全处一致，
-    # history 降序且首项即当前版本（此前升序与市场惯例相反）
-    mod = _load_plugin()
-    version = mod.VarietyResourceManager.plugin_version
-    assert version == "1.6.1"
-    for fname in ("package.v3.json", "package.v3-entry.json"):
-        entry = json.loads((ROOT / fname).read_text())[
-            "VarietyResourceManager"]
-        assert entry["version"] == version, fname
-        keys = list(entry["history"])
-        assert keys[0] == f"v{version}", fname
-        assert keys == sorted(keys, reverse=True), fname
-
-
-def test_get_form_v152_dual_search_sticky_no_manual_qb():
+def test_get_form_is_basics_only_v180():
+    """v1.8.0：配置页只保留全局基础设置，无任何资源/添加/文本项。"""
     mod = _load_plugin()
     from varietyresourcemanager.core import normalize_resource
     plugin = mod.VarietyResourceManager()
@@ -193,21 +155,57 @@ def test_get_form_v152_dual_search_sticky_no_manual_qb():
     plugin._data = {}
     form, defaults = plugin.get_form()
     text = json.dumps(form, ensure_ascii=False)
-    # 双搜索框一行：订阅下拉 + TMDB 搜索（名字或 ID）
-    for needle in ("TMDB 搜索添加", "add_tmdb_query", "检测目录",
-                   "整理入库根目录", "资源管理已搬到"):
+    # 全局基础项均在
+    for needle in ("定时 Cron", "检测目录", "整理入库根目录",
+                   "插件下载目录", "qB 下载器", "入库后精准刮削",
+                   "刷新用 Emby 服务器", "季目录格式", "搜索预算"):
         assert needle in text, needle
-    # 手动 qB 填写与旧复杂搜索框/纳入开关全部去掉
-    for gone in ("手动 qB 地址", "qb_host", "qb_password",
-                 "add_keyword", "add_title", "add_tmdb_id",
-                 '"label": "纳入管理"', "res_sub35_managed", "__manual__"):
+    # 任何资源相关字段/添加框/文本配置卡片都不在配置页
+    for gone in ("TMDB 搜索添加", "add_tmdb_query", "add_sub_id",
+                 "add_keyword", "add_title", "add_tmdb_id", "add_year",
+                 "add_season", "managed_subs", "rules_text",
+                 "res_sub35_keyword", "res_sub35_library_dir",
+                 "res_sub35_download_dir", "· 文本配置",
+                 "手动 qB 地址", "qb_host", "qb_password", "__manual__"):
         assert gone not in text, gone
-    # 页签头 sticky 固定
-    assert defaults["add_tmdb_query"] == ""
+    # defaults 也不含资源管理字段（防保存基础设置时复活/误删资源）
+    for key in ("managed_subs", "rules_text", "add_tmdb_query",
+                "add_sub_id", "add_keyword", "add_season"):
+        assert key not in defaults, key
+    assert defaults["library_dir"] == ""
+    assert defaults["cron"] == "0 */6 * * *"
+    # 无 md=1 窄框
+    nodes = list(_walk(form))
+    assert not [n for n in nodes if n.get("component") == "VCol"
+                and n.get("props", {}).get("md") == 1]
+
+
+def test_version_consistent_everywhere():
+    # plugin_version / package.v3.json 一致，history 降序且首项即当前版本
+    mod = _load_plugin()
+    version = mod.VarietyResourceManager.plugin_version
+    assert version == "1.8.0"
+    entry = json.loads((ROOT / "package.v3.json").read_text())[
+        "VarietyResourceManager"]
+    assert entry["version"] == version
+    keys = list(entry["history"])
+    assert keys[0] == f"v{version}"
+    assert keys == sorted(keys, reverse=True)
+
+
+def test_get_form_v180_no_manual_qb():
+    """v1.8.0：手动 qB 连接不暴露；入库目录为全局基础项。"""
+    mod = _load_plugin()
+    plugin = mod.VarietyResourceManager()
+    plugin._resources = []
+    plugin._data = {}
+    form, defaults = plugin.get_form()
+    text = json.dumps(form, ensure_ascii=False)
+    for gone in ("手动 qB 地址", "qb_host", "qb_port", "qb_username",
+                 "qb_password", "qb_ssl"):
+        assert gone not in text, gone
     assert '"label": "整理入库根目录"' in text
-    # v1.6.1 配置页无资源管理页签/双搜索/左列表
-    for gone in ("add_sub_id", "_selected_resource", "资源列表（1）"):
-        assert gone not in text, gone
+    assert defaults["library_dir"] == ""
 
 
 def test_check_path_and_add_api(tmp_path):

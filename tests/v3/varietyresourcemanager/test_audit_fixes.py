@@ -486,6 +486,38 @@ def test_organize_collection_split_per_file(tmp_path):
     assert len(dsts) == 2
 
 
+def test_global_library_dir_overrides_legacy_snapshot(tmp_path):
+    """v1.8.0：入库根目录是配置页全局项，资源/记录里的旧目录不得覆盖它。"""
+    module, plugin = _make_plugin(tmp_path, search_contexts=[])
+    global_lib = str(tmp_path / "lib")
+    plugin._resources[0]["library_dir"] = str(tmp_path / "old_res_lib")
+    save = tmp_path / "dl" / "现在就出发"
+    save.mkdir(parents=True)
+    f1 = save / "现在就出发 第四季 第7期加更.mkv"
+    f1.write_bytes(b"a" * 10)
+    records = {"legacy": {
+        "key": "legacy", "sub_id": "sub35", "show": "现在就出发",
+        "year": "2023", "status": "pending_downloaded", "hash": "e" * 40,
+        "s0_episode": None, "collection": True, "season": 4,
+        "downloader": "__manual__",
+        "library_dir": str(tmp_path / "old_record_lib"), "files": []}}
+
+    class FakeClient:
+        def torrent_info_result(self, h):
+            return "ok", {"progress": 1.0, "state": "stalledUP",
+                          "amount_left": 0, "save_path": str(save),
+                          "name": "legacy"}
+
+        def torrent_files(self, h):
+            return [{"name": f1.name}]
+
+    plugin._qb_client = lambda res=None, downloader="": FakeClient()
+    plugin._organize_downloaded(records, [])
+    assert records["legacy"]["status"] == "organized"
+    dst = records["legacy"]["files"][0]["dst"]
+    assert dst.startswith(global_lib), dst
+
+
 def test_api_partial_update_and_events_limit(tmp_path):
     module, plugin = _make_plugin(tmp_path, search_contexts=[])
     result = plugin.api_update_resource("sub35", include="")
