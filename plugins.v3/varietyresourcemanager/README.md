@@ -132,7 +132,16 @@ chips、目录与待确认清单）；订阅活动分类页签带计数，按日
   （带原名/剧情/首播/季集，overwrite 前自动备份为 .bak_scrape_*）。
 - 幂等：已写过或 nfo 已含 `type="tmdb"` 的集直接跳过，不覆盖手工精修；
   签名记录在 `scraped_sigs`，重装/升级不重复刮。
-- 可选 Emby 刷新：配置「Emby 地址」+「Emby API Key」后，刮削成功即按文件路径
-  反查条目，把同剧（SeriesId）同季同集的**全部版本（本地 mkv + 115 strm）一起
-  Refresh**；两项留空则只刮削不刷新。
+- 可选 Emby 刷新：在配置页「刷新用 Emby 服务器」下拉里选一个 MP 已配置的 Emby
+  （v1.5.5 起，复用 MP 自己的连接，不用手填地址/Key；凭据不落插件配置），刮削成功
+  即按文件路径反查条目，把同剧（SeriesId）同季同集的**全部版本（本地 mkv + 115 strm）
+  一起 Refresh**；留空则只刮削不刷新。
 - 全程防御式：刮削/刷新异常只记日志，绝不影响入库主流程与通知。
+
+## v1.5.5 Emby 服务器选择器
+- 配置页新增「刷新用 Emby 服务器」下拉，选项来自 `MediaServerHelper().get_configs()`
+  里 type=emby 且启用的服务器（名称+「MP 配置」标注），与 MP 自己用的是同一连接。
+- 选中后按服务器名取 host/apikey 刷新；旧的手填 `emby_url`/`emby_api_key` 降级为可选
+  覆盖（兼容旧配置），新配置无需填写。
+- 解析容错：Helper 不可用时回退 `ServiceConfigHelper.get_mediaserver_configs()`，
+  字段兼容 host/url/base_url 与 apikey/api_key/token。
