@@ -5,7 +5,7 @@ MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还�
 自有目录（须在 MP 监控整理目录之外，避免被整理管线误刮削），完成后按 TMDB
 Season 0（Specials）稀疏集号硬链接进媒体库：
   <库>/<剧名> (<年>)/Season 0/<剧名> - S00E189 - 第4季 第7期加更.mkv
-v1.5.4 起：入库后自动调 MP 内核写精确 TMDB nfo 并刷新 Emby（可在配置关闭/配 Emby）。
+v1.5.4 起：入库后自动调 MP 内核写精确 TMDB nfo；v1.5.5 起可在配置页选 MP 已配置的 Emby 服务器刷新。
 未匹配 TMDB 的进待确认列表，可手动映射。
 """
 from __future__ import annotations
@@ -64,7 +64,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.4"
+    plugin_version = "1.5.5"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -100,8 +100,9 @@ class VarietyResourceManager(_PluginBase):
     _qb_clients: dict = {}
     # v1.5.4：入库后精准刮削 + Emby 刷新
     _scrape_after_organize = True
-    _emby_url = ""
-    _emby_api_key = ""
+    _emby_server = ""        # v1.5.5：选中的 MP 已配置媒体服务器 name
+    _emby_url = ""           # v1.5.4 兼容：手动覆盖地址（新配置不用填）
+    _emby_api_key = ""       # v1.5.4 兼容：手动覆盖 Key
 
     # ---------- 生命周期 ----------
     def init_plugin(self, config: Optional[dict] = None) -> None:
@@ -131,6 +132,7 @@ class VarietyResourceManager(_PluginBase):
         self._qb_password = config.get("qb_password") or ""
         # v1.5.4：刮削/Emby 配置（默认开刮削；Emby 需显式配置才刷新）
         self._scrape_after_organize = config.get("scrape_after_organize", True) is not False
+        self._emby_server = (config.get("emby_server") or "").strip()
         self._emby_url = (config.get("emby_url") or "").strip().rstrip("/")
         self._emby_api_key = (config.get("emby_api_key") or "").strip()
         self._qb_ssl = bool(config.get("qb_ssl"))
@@ -868,12 +870,27 @@ class VarietyResourceManager(_PluginBase):
                 logger.warning(f"综艺资源管理器：刮削失败 {dst} -> {_e}")
         if done:
             self.save_data("scraped_sigs", done)
-        # Emby 刷新（可选）
-        if not scraped_paths or not getattr(self, "_emby_url", "") or not getattr(self, "_emby_api_key", ""):
+        # Emby 刷新（可选）：优先用下拉选中的 MP 已配置服务器；手填值可覆盖
+        if not scraped_paths:
+            return
+        _base, _key = "", ""
+        _srv = getattr(self, "_emby_server", "") or ""
+        if _srv:
+            try:
+                _cfg = (self._mp_emby_configs() or {}).get(_srv) or {}
+                _base = _cfg.get("host", "")
+                _key = _cfg.get("apikey", "")
+            except Exception as _e:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：读取选中 Emby 配置失败 {_e}")
+        # v1.5.4 手动覆盖（兼容旧配置）
+        if getattr(self, "_emby_url", ""):
+            _base = self._emby_url
+        if getattr(self, "_emby_api_key", ""):
+            _key = self._emby_api_key
+        if not _base or not _key:
             return
         try:
-            _base = self._emby_url
-            _hdr = {"X-Emby-Token": self._emby_api_key}
+            _hdr = {"X-Emby-Token": _key}
             _req = _uq.Request(
                 _base + "/emby/Items?Recursive=true&IncludeItemTypes=Episode&"
                         "Fields=Path,SeriesId,IndexNumber,ParentIndexNumber",
@@ -924,6 +941,34 @@ class VarietyResourceManager(_PluginBase):
             if dtype and "qbittorrent" not in dtype and dtype != "qb":
                 continue
             result[name] = conf
+        return result
+
+    def _mp_emby_configs(self) -> dict:
+        """MP 已配置的 Emby 媒体服务器 {name: {"host":..,"apikey":..}}。
+        复用 MP 自己的连接配置（凭据不落插件配置/日志）；读不到返回 {}。"""
+        try:
+            from app.sdk.services import MediaServerHelper
+            configs = MediaServerHelper().get_configs() or {}
+        except Exception:  # noqa: BLE001
+            try:
+                from app.sdk.services import ServiceConfigHelper
+                configs = {c.name: c for c in
+                           (ServiceConfigHelper.get_mediaserver_configs() or [])
+                           if getattr(c, "name", None)}
+            except Exception:  # noqa: BLE001
+                return {}
+        result = {}
+        for name, conf in (configs or {}).items():
+            stype = str(self._conf_get(conf, "type") or "").lower()
+            if stype and "emby" not in stype:
+                continue
+            cc = self._conf_get(conf, "config") or {}
+            host = str(self._conf_get(cc, "host", "url", "base_url") or "").strip().rstrip("/")
+            key = str(self._conf_get(cc, "apikey", "api_key", "token") or "").strip()
+            enabled = self._conf_get(conf, "enabled")
+            if not host or not key or enabled is False:
+                continue
+            result[name] = {"host": host, "apikey": key}
         return result
 
     def _qb_client(self, res: Optional[dict] = None,
@@ -1399,6 +1444,11 @@ class VarietyResourceManager(_PluginBase):
         _dl_check = check_path(self._download_dir)
         downloader_items = [{"title": f"{name}（MP 配置）", "value": name}
                             for name in self._mp_qb_configs()]
+        # v1.5.5：MP 已配置的 Emby 服务器，供刷新下拉选择
+        try:
+            emby_items = list(self._mp_emby_configs().keys())
+        except Exception:  # noqa: BLE001
+            emby_items = []
         # v1.5.2：不再提供手动 qB 连接填写，只用 MP 下载器下拉
         # （旧配置 downloader=__manual__ 时后端仍读已存 qb_* 兼容）
 
@@ -1420,11 +1470,11 @@ class VarietyResourceManager(_PluginBase):
                       **{"persistent-hint": True}),
             ]},
             {"component": "VRow", "content": [
-                field("VTextField", "emby_url", "Emby 地址（可选）", md=6,
-                      hint="如 http://192.168.110.33:8096，留空不刷新 Emby",
-                      **{"persistent-hint": True}),
-                field("VTextField", "emby_api_key", "Emby API Key（可选）", md=6,
-                      hint="仅刷新用；留空则只刮削不刷新",
+                field("VSelect", "emby_server", "刷新用 Emby 服务器", md=12,
+                      items=[{"title": f"{n}（MP 配置）", "value": n}
+                             for n in emby_items],
+                      clearable=True,
+                      hint="从 MP 已配置的 Emby 里选；留空则只刮削不刷新",
                       **{"persistent-hint": True}),
             ]},
             {"component": "VRow", "content": [
