@@ -29,6 +29,7 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    group_events_by_date, hardlink, is_within, make_event,
                    match_include_exclude, match_tmdb_special, migrate_legacy,
                    normalize_resource, parse_extra, resource_key,
+                   sync_managed_form,
                    resource_stats, s0_target_total, safe_name,
                    safe_season_dir, should_retry, status_label, why_none)
 from .qb import QbClient, magnet_hash, validate_torrent_bytes
@@ -39,7 +40,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.5.0"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -196,7 +197,10 @@ class VarietyResourceManager(_PluginBase):
                     r["sites"] = info["sites"]
                     if not r["downloader"]:
                         r["downloader"] = info["downloader"]
-        resources = apply_form_values(resources, config)
+        synced = sync_managed_form(resources, subs, config) \
+            if subs_ok else None
+        resources = synced if synced is not None else \
+            apply_form_values(resources, config)
         # 搜索/手动添加（保存时触发，添加后清空字段）
         added = self._maybe_add_resource(config, resources)
         self._resources = resources
@@ -1261,93 +1265,194 @@ class VarietyResourceManager(_PluginBase):
             ]},
         ]
 
-        # ---- 资源管理页签 ----
+        # ---- 资源管理页签（v1.5.0 左右分栏，仿站点刷流）----
+        # 联动机制：左侧 VTabs（纵向列表）与右侧 VWindow 共用
+        # model=_selected_resource，点击左侧即切换右侧配置面板，
+        # 与外层基础/资源页签同一套已验证的 schema 联动方式；
+        # 顶部搜索框 VAutocomplete 同 model，搜到即跳转对应面板。
+        # 候选 = 全部当前订阅 + 手动资源，每项都有配置面板，
+        # 「纳入管理」开关决定是否纳入（不再有保存后才出现的卡片）。
         defaults: dict[str, Any] = {}
+        subs_by_id, _subs_ok = self._subs_by_id()
+        existing = {r["key"]: r for r in self._resources}
+        candidates: list[tuple[dict, bool]] = []  # (资源, 是否纳入)
+        for sub_id, info in subs_by_id.items():
+            key = resource_key(sub_id=sub_id)
+            res = existing.get(key) or migrate_legacy(
+                [sub_id], None, {sub_id: info})[0]
+            candidates.append((res, key in existing))
+        for res in self._resources:
+            if res["source"] != "sub":
+                candidates.append((res, True))
+        preset_items = [{"title": w, "value": w} for w in KEYWORD_PRESETS]
+
+        def span(text):
+            return {"component": "span", "text": str(text)}
+
+        def chip(text, color=None):
+            props = {"size": "small", "variant": "tonal"}
+            if color:
+                props["color"] = color
+            return {"component": "VChip", "props": props,
+                    "content": [span(text)]}
+
+        search_items = [
+            {"title": f"{r['title']} S{r['season']:02d}"
+                      + ("（管理中）" if managed else ""),
+             "value": r["key"]}
+            for r, managed in candidates]
         manage = [
-            {"component": "VAlert", "props": {"type": "info", "variant": "tonal",
-             "text": "勾选当前电视剧订阅纳入管理，或搜索添加未订阅资源；"
-                     "每个资源单独配关键字规则与默认季，保存后生效。"}},
-            {"component": "VRow", "content": [
-                field("VAutocomplete", "managed_subs",
-                      "从当前订阅选择（可搜索筛选）", md=12,
-                      items=sub_items, multiple=True, chips=True,
-                      clearable=True, **{"closable-chips": True}),
-            ]},
-            {"component": "VCard", "props": {"variant": "outlined"},
-             "content": [
-                {"component": "VCardTitle", "content": [
-                    {"component": "span", "text": "搜索添加其他资源"}]},
+            {"component": "VCard", "props": {"variant": "outlined",
+             "class": "mb-3"}, "content": [
                 {"component": "VCardText", "content": [
                     {"component": "VRow", "content": [
+                        field("VAutocomplete", "_selected_resource",
+                              "搜索订阅 / 资源（选中即定位到其配置）",
+                              md=12, items=search_items, clearable=True,
+                              **{"prepend-inner-icon": "mdi-magnify"}),
+                    ]},
+                    {"component": "VRow", "content": [
                         field("VTextField", "add_keyword",
-                              "TMDB 搜索关键词（保存时搜索并添加首个剧集结果）",
-                              md=5),
-                        field("VTextField", "add_title",
-                              "或直接填剧名", md=3),
-                        field("VTextField", "add_tmdb_id", "TMDB ID（可选）",
+                              "TMDB 搜索添加（保存时添加首个剧集结果）",
+                              md=4),
+                        field("VTextField", "add_title", "或直接填剧名", md=3),
+                        field("VTextField", "add_tmdb_id", "TMDB ID",
                               cols=6, md=2),
-                        field("VTextField", "add_year", "年份（可选）",
+                        field("VTextField", "add_year", "年份",
                               cols=6, md=1),
                         field("VTextField", "add_season", "默认季",
                               cols=6, md=1, type="number"),
+                        {"component": "VCol", "props": {"cols": 6, "md": 1},
+                         "content": [chip(f"管理中 "
+                                          f"{sum(1 for _, m in candidates if m)}"
+                                          f" / {len(candidates)}",
+                                          "primary")]},
                     ]},
                 ]},
              ]},
         ]
-        preset_items = [{"title": w, "value": w} for w in KEYWORD_PRESETS]
-        for res in self._resources:
-            key = res["key"]
-            prefix = f"res_{key}_"
-            defaults[prefix + "enabled"] = res["enabled"]
-            defaults[prefix + "season"] = res["season"]
-            defaults[prefix + "keyword"] = res["keyword"]
-            defaults[prefix + "include"] = res["include"]
-            defaults[prefix + "exclude"] = res["exclude"]
-            defaults[prefix + "download_dir"] = res["download_dir"]
-            defaults[prefix + "library_dir"] = res["library_dir"]
-            defaults[prefix + "delete"] = False
-            src = "订阅" if res["source"] == "sub" else "手动添加"
-            title = res["title"] + (f" ({res['year']})" if res["year"] else "")
-            manage.append({"component": "VCard",
-                           "props": {"variant": "outlined"}, "content": [
-                {"component": "VCardTitle", "content": [
-                    {"component": "span",
-                     "text": f"{title} · {src}"
-                             + (f" · TMDB {res['tmdb_id']}"
-                                if res["tmdb_id"] else "")}]},
-                {"component": "VCardText", "content": [
-                    {"component": "VRow", "content": [
-                        field("VSwitch", prefix + "enabled", "启用", cols=6, md=2),
-                        field("VTextField", prefix + "season",
-                              "默认 TMDB 季（搜索/期号映射）", cols=6, md=3,
-                              type="number"),
-                        field("VTextField", prefix + "keyword",
-                              "搜索词（空=剧名）", md=4),
-                        field("VSwitch", prefix + "delete",
-                              "移除管理（保存生效）", cols=6, md=3),
-                    ]},
-                    {"component": "VRow", "content": [
-                        field("VCombobox", prefix + "include",
-                              "包含关键字（可输入添加）", md=6,
-                              items=preset_items, multiple=True, chips=True,
-                              **{"closable-chips": True}),
-                        field("VCombobox", prefix + "exclude",
-                              "排除关键字（可输入添加）", md=6,
-                              items=preset_items, multiple=True, chips=True,
-                              **{"closable-chips": True}),
-                    ]},
-                    {"component": "VRow", "content": [
-                        field("VTextField", prefix + "download_dir",
-                              "下载目录覆盖（可选）", md=6),
-                        field("VTextField", prefix + "library_dir",
-                              "入库目录覆盖（可选）", md=6),
-                    ]},
-                ]},
+        if not candidates:
+            manage.append({"component": "VAlert", "props": {
+                "type": "warning", "variant": "tonal",
+                "text": "暂无当前电视剧订阅：可用上方 TMDB 搜索添加资源，"
+                        "保存后出现在左侧列表。"}})
+        else:
+            left_tabs, right_items = [], []
+            for res, managed in candidates:
+                key = res["key"]
+                prefix = f"res_{key}_"
+                defaults[prefix + "managed"] = managed
+                defaults[prefix + "enabled"] = res["enabled"]
+                defaults[prefix + "season"] = res["season"]
+                defaults[prefix + "keyword"] = res["keyword"]
+                defaults[prefix + "include"] = res["include"]
+                defaults[prefix + "exclude"] = res["exclude"]
+                defaults[prefix + "download_dir"] = res["download_dir"]
+                defaults[prefix + "library_dir"] = res["library_dir"]
+                defaults[prefix + "delete"] = False
+                src = "订阅" if res["source"] == "sub" else "手动添加"
+                status = ("管理中" if managed and res["enabled"]
+                          else "已停用" if managed else "未纳入")
+                status_color = ("success" if status == "管理中"
+                                else "warning" if status == "已停用"
+                                else None)
+                kw_summary = "、".join(res["include"][:4]) or "全收"
+                left_tabs.append({
+                    "component": "VTab",
+                    "props": {"value": key, "class": "text-left"},
+                    "content": [{"component": "div",
+                                 "props": {"class": "text-left py-1"},
+                                 "content": [
+                        {"component": "div", "content": [
+                            span("● " if managed else "○ "),
+                            span(res["title"])]},
+                        {"component": "div", "content": [
+                            span(f"{src} · S{res['season']:02d} · "
+                                 f"{kw_summary}")]},
+                    ]}]})
+                title = res["title"] + (
+                    f" ({res['year']})" if res["year"] else "")
+                header = [span(f"{title}　"),
+                          chip(status, status_color),
+                          chip(f"第 {res['season']} 季", "primary"),
+                          chip(src)]
+                if res["tmdb_id"]:
+                    header.append(chip(f"TMDB {res['tmdb_id']}"))
+                summary = [
+                    {"component": "div", "content": [
+                        span(f"运行状态：{status} · 默认季 "
+                             f"S{res['season']:02d} · 包含关键字 "
+                             f"{'、'.join(res['include']) or '（全收）'}"
+                             + (f" · 排除 {'、'.join(res['exclude'])}"
+                                if res["exclude"] else ""))]},
+                ]
+                toggles = [
+                    field("VSwitch", prefix + "managed",
+                          "纳入管理", cols=6, md=3,
+                          hint="关=移出管理", **{"persistent-hint": True}),
+                    field("VSwitch", prefix + "enabled", "启用",
+                          cols=6, md=3),
+                    field("VTextField", prefix + "season",
+                          "默认 TMDB 季（搜索/期号映射）", cols=6, md=3,
+                          type="number"),
+                    field("VTextField", prefix + "keyword",
+                          "搜索词（空=剧名）", cols=6, md=3),
+                ]
+                if res["source"] != "sub":
+                    toggles.append(field(
+                        "VSwitch", prefix + "delete",
+                        "移除管理（保存生效）", cols=6, md=3))
+                right_items.append({
+                    "component": "VWindowItem", "props": {"value": key},
+                    "content": [{"component": "VCard",
+                                 "props": {"variant": "outlined"},
+                                 "content": [
+                        {"component": "VCardTitle", "content": header},
+                        {"component": "VCardText", "content": [
+                            *summary,
+                            {"component": "VRow", "content": toggles},
+                            {"component": "VRow", "content": [
+                                field("VCombobox", prefix + "include",
+                                      "包含关键字（可输入添加）", md=6,
+                                      items=preset_items, multiple=True,
+                                      chips=True,
+                                      **{"closable-chips": True}),
+                                field("VCombobox", prefix + "exclude",
+                                      "排除关键字（可输入添加）", md=6,
+                                      items=preset_items, multiple=True,
+                                      chips=True,
+                                      **{"closable-chips": True}),
+                            ]},
+                            {"component": "VRow", "content": [
+                                field("VTextField", prefix + "download_dir",
+                                      "下载目录覆盖（可选）", md=6),
+                                field("VTextField", prefix + "library_dir",
+                                      "入库目录覆盖（可选）", md=6),
+                            ]},
+                        ]},
+                    ]}]})
+            first_key = next(
+                (r["key"] for r, m in candidates if m),
+                candidates[0][0]["key"])
+            defaults["_selected_resource"] = first_key
+            manage.append({"component": "VRow", "content": [
+                {"component": "VCol", "props": {"cols": 12, "md": 4},
+                 "content": [{"component": "VCard",
+                              "props": {"variant": "outlined"},
+                              "content": [
+                    {"component": "VCardTitle", "content": [
+                        span(f"资源列表（{len(candidates)}）")]},
+                    {"component": "VTabs",
+                     "props": {"model": "_selected_resource",
+                               "direction": "vertical",
+                               "color": "primary"},
+                     "content": left_tabs},
+                 ]}]},
+                {"component": "VCol", "props": {"cols": 12, "md": 8},
+                 "content": [{"component": "VWindow",
+                              "props": {"model": "_selected_resource"},
+                              "content": right_items}]},
             ]})
-        if not self._resources:
-            manage.append({"component": "VAlert",
-                           "props": {"type": "warning", "variant": "tonal",
-                                     "text": "尚未纳入任何资源：上方勾选订阅或搜索添加，保存后这里出现每资源规则卡片。"}})
 
         form = [{"component": "VForm", "content": [
             {"component": "VTabs", "props": {"model": "_tab"}, "content": [
@@ -1381,197 +1486,418 @@ class VarietyResourceManager(_PluginBase):
         return form, defaults
 
     def get_page(self) -> list[dict]:
-        """详情页三页签：文件统计 / 订阅活动 / 纳入管理（对齐 MP 原生可视化）。"""
+        """详情页三页签：文件统计 / 订阅活动 / 纳入管理。
+
+        v1.5.0 与配置页「资源管理」同一套视觉：顶部总览条 +
+        左资源列表（纵向 VTabs）/ 右详情（VWindow）共用 model 联动，
+        卡片 + chips + 进度条，手机端左右栏上下堆叠。
+        """
         import datetime as _dt
         records = list((self.get_data("records") or {}).values())
         pending = self.get_data("pending") or []
         totals = self.get_data("s0_totals") or {}
         events = self.get_data("events") or []
+        stats_by_key = {r["key"]: resource_stats(r, records,
+                                                  totals.get(r["key"]))
+                        for r in self._resources}
 
+        # ---- 通用小组件（与 get_form 资源管理页一致的风格）----
         def span(text):
             return {"component": "span", "text": str(text)}
 
+        def div(content, cls=None):
+            node = {"component": "div", "content": content}
+            if cls:
+                node["props"] = {"class": cls}
+            return node
+
         def chip(text, color=None):
-            props = {"size": "small", "variant": "tonal"}
+            props = {"size": "small", "variant": "tonal", "class": "ma-1"}
             if color:
                 props["color"] = color
             return {"component": "VChip", "props": props,
                     "content": [span(text)]}
 
+        def card(title_content, body, cls="mb-3"):
+            content = []
+            if title_content:
+                content.append({"component": "VCardTitle",
+                                "content": title_content})
+            content.append({"component": "VCardText", "content": body})
+            return {"component": "VCard",
+                    "props": {"variant": "outlined", "class": cls},
+                    "content": content}
+
+        def alert(text, kind="info"):
+            return {"component": "VAlert", "props": {
+                "type": kind, "variant": "tonal", "class": "mb-3",
+                "text": text}}
+
+        def tile(label, value, color=None, cols=6, md=2):
+            value_node = div([span(value)],
+                             "text-h6 font-weight-bold"
+                             + (f" text-{color}" if color else ""))
+            return {"component": "VCol",
+                    "props": {"cols": cols, "sm": 4, "md": md},
+                    "content": [{"component": "VCard",
+                                 "props": {"variant": "outlined",
+                                           "class": "h-100"},
+                                 "content": [{"component": "VCardText",
+                                              "props": {"class": "pa-3"},
+                                              "content": [
+                        div([span(label)],
+                            "text-caption text-medium-emphasis"),
+                        value_node]}]}]}
+
         def progress(label, value, total, pct, color):
             return {"component": "VCol", "props": {"cols": 12, "md": 6},
                     "content": [
-                        {"component": "div", "content": [
-                            span(f"{label}　{value}/{total}") ]},
+                        div([span(f"{label}　"),
+                             span(f"{value}/{total}"),
+                             chip(f"{pct}%", color)],
+                            "text-subtitle-2 mb-1"),
                         {"component": "VProgressLinear",
                          "props": {"model-value": pct, "color": color,
                                    "height": 8, "rounded": True}}]}
 
+        def left_panel(title, model, items):
+            """左栏资源列表：状态点 + 剧名 + 摘要，点击联动右栏。"""
+            tabs = []
+            for it in items:
+                tabs.append({
+                    "component": "VTab",
+                    "props": {"value": it["key"], "class": "text-left"},
+                    "content": [div([
+                        div([span(it["dot"] + " "),
+                             span(it["title"])],
+                            "text-subtitle-2"),
+                        div([span(it["sub"])],
+                            "text-caption text-medium-emphasis"),
+                    ], "text-left py-1")]})
+            return {"component": "VCol", "props": {"cols": 12, "md": 4},
+                    "content": [card([span(title)], [
+                        {"component": "VTabs",
+                         "props": {"model": model,
+                                   "direction": "vertical",
+                                   "color": "primary"},
+                         "content": tabs}], cls="")]}
+
+        def right_panel(model, items):
+            return {"component": "VCol", "props": {"cols": 12, "md": 8},
+                    "content": [{"component": "VWindow",
+                                 "props": {"model": model},
+                                 "content": items}]}
+
+        def res_title(res):
+            return res["title"] + (f" ({res['year']})"
+                                    if res["year"] else "")
+
+        def res_header(res, extra=()):
+            header = [span(f"{res_title(res)}　"),
+                      chip("管理中" if res["enabled"] else "已停用",
+                           "success" if res["enabled"] else "warning"),
+                      chip(f"第 {res['season']} 季", "primary"),
+                      chip("订阅" if res["source"] == "sub"
+                           else "手动添加")]
+            if res["tmdb_id"]:
+                header.append(chip(f"TMDB {res['tmdb_id']}"))
+            header.extend(extra)
+            return header
+
+        def kw_chips(res):
+            body = [div([span("包含关键字")],
+                        "text-caption text-medium-emphasis")]
+            body.append(div([chip(w, "success") for w in res["include"]]
+                            or [chip("全收")]))
+            if res["exclude"]:
+                body.append(div([span("排除关键字")],
+                                "text-caption text-medium-emphasis mt-2"))
+                body.append(div([chip(w, "error")
+                                 for w in res["exclude"]]))
+            return body
+
         status_color = {"organized": "success", "downloading": "info",
                         "download_failed": "error",
-                        "torrent_missing": "error"}
+                        "torrent_missing": "error",
+                        "pending": "warning",
+                        "pending_downloaded": "warning",
+                        "matched_manual": "warning"}
 
-        # ---- 文件统计 ----
-        files_tab = []
+        # ---- 顶部总览条 ----
+        agg = {k: sum(s[k] for s in stats_by_key.values())
+               for k in ("organized", "downloading", "pending", "failed")}
+        overview = card(None, [{"component": "VRow", "content": [
+            tile("管理中资源",
+                 f"{sum(1 for r in self._resources if r['enabled'])}"
+                 f" / {len(self._resources)}", "primary"),
+            tile("已入库", agg["organized"], "success"),
+            tile("下载中", agg["downloading"], "info"),
+            tile("待确认", agg["pending"],
+                 "warning" if agg["pending"] else None),
+            tile("失败", agg["failed"],
+                 "error" if agg["failed"] else None),
+            tile("活动事件", len(events)),
+        ]}])
+
+        # ---- 文件统计：左资源列表 / 右进度 + S00E 卡片网格 ----
         if not self._resources:
-            files_tab.append({"component": "VAlert", "props": {
-                "type": "warning", "variant": "tonal",
-                "text": "尚未纳入管理资源：到配置页「资源管理」勾选订阅或搜索添加。"}})
-        for res in self._resources:
-            stats = resource_stats(res, records, totals.get(res["key"]))
-            mine = sorted(
-                (r for r in records if r.get("sub_id") == res["key"]),
-                key=lambda r: (r.get("s0_episode") or 9999,
-                               -(r.get("created") or 0)))
-            title = res["title"] + (f" ({res['year']})" if res["year"] else "")
-            header = [span(f"订阅文件 · {title}　"),
-                      chip(f"第 {res['season']} 季", "primary")]
-            if res["year"]:
-                header.append(chip(res["year"]))
-            header.append(chip("管理中" if res["enabled"] else "已停用",
-                               "success" if res["enabled"] else None))
-            header.append(chip(
-                "订阅" if res["source"] == "sub" else "手动添加"))
-            if not stats["s0_total_known"]:
-                header.append(chip("总数待首次运行确认"))
-            card_content = [
-                {"component": "VCardTitle", "content": header},
-                {"component": "VCardText", "content": [
+            files_tab = [alert(
+                "尚未纳入管理资源：到配置页「资源管理」打开订阅的"
+                "「纳入管理」开关，或用 TMDB 搜索添加。", "warning")]
+        else:
+            left_items, right_items = [], []
+            for res in self._resources:
+                stats = stats_by_key[res["key"]]
+                mine = sorted(
+                    (r for r in records if r.get("sub_id") == res["key"]),
+                    key=lambda r: (r.get("s0_episode") or 9999,
+                                   -(r.get("created") or 0)))
+                left_items.append({
+                    "key": res["key"],
+                    "dot": "●" if res["enabled"] else "○",
+                    "title": res["title"],
+                    "sub": (f"入库 {stats['organized']}/{stats['total']}"
+                            f" · 下载中 {stats['downloading']}"
+                            + (f" · 待确认 {stats['pending']}"
+                               if stats["pending"] else ""))})
+                body = [
                     {"component": "VRow", "content": [
-                        progress("下载", stats["downloaded"], stats["total"],
-                                 stats["download_pct"], "info"),
-                        progress("入库", stats["organized"], stats["total"],
-                                 stats["organized_pct"], "success")]},
-                    {"component": "div", "content": [span(
-                        f"已发现 {stats['discovered']} 项 · 下载中 "
-                        f"{stats['downloading']} · 待确认 {stats['pending']} · "
-                        f"失败 {stats['failed']} · 关键字 "
-                        f"{'、'.join(res['include'])}")]},
-                ]},
-            ]
-            for r in mine[:60]:
-                s0 = (f"S00E{r['s0_episode']:02d}" if r.get("s0_episode")
-                      else "S00E??")
-                ep_name = r.get("ep_title") or (
-                    f"第{r.get('period')}期{r.get('extra_type') or ''}")
-                lines = [f"{s0}　{ep_name}　[{status_label(r)}]"
-                         + (f"　{r['extra_type']}" if r.get("extra_type") else "")]
-                if r.get("title"):
-                    lines.append(f"源种子：{r['title']}"
-                                 + (f"（{r['site_name']}）"
-                                    if r.get("site_name") else ""))
-                if r.get("hash"):
-                    lines.append(f"Hash：{r['hash']}")
-                for f in r.get("files") or []:
-                    lines.append(f"下载文件：{f.get('src')}")
-                    lines.append(f"媒体库文件：{f.get('dst')}"
-                                 + (f"（{f.get('mode')}）" if f.get("mode") else ""))
-                    if f.get("dst2"):
-                        lines.append(f"第二链接：{f['dst2']}")
-                card_content.append({"component": "VCard", "props": {
-                    "variant": "outlined", "class": "ma-2"}, "content": [
-                    {"component": "VCardText", "content": [
-                        {"component": "div", "content": [
-                            chip(s0, "primary"), span(f" {ep_name} "),
-                            chip(status_label(r),
-                                 status_color.get(r.get("status")))]},
-                        *[{"component": "div", "content": [span(line)]}
-                          for line in lines[1:]],
-                    ]}]})
-            if len(mine) > 60:
-                card_content.append({"component": "VAlert", "props": {
-                    "type": "info", "variant": "tonal",
-                    "text": f"仅展示前 60 项，共 {len(mine)} 项，完整记录见 API /records。"}})
-            if not mine:
-                card_content.append({"component": "VAlert", "props": {
-                    "type": "info", "variant": "tonal",
-                    "text": "暂无文件记录，运行一轮后这里显示下载/入库文件。"}})
-            files_tab.append({"component": "VCard",
-                              "props": {"variant": "outlined"},
-                              "content": card_content})
+                        tile("已发现", stats["discovered"], md=2),
+                        tile("已下载", stats["downloaded"], "info", md=2),
+                        tile("已入库", stats["organized"], "success", md=2),
+                        tile("下载中", stats["downloading"], "info", md=2),
+                        tile("待确认", stats["pending"],
+                             "warning" if stats["pending"] else None, md=2),
+                        tile("失败", stats["failed"],
+                             "error" if stats["failed"] else None, md=2),
+                    ]},
+                    {"component": "VRow", "props": {"class": "mt-1"},
+                     "content": [
+                        progress("下载进度", stats["downloaded"],
+                                 stats["total"], stats["download_pct"],
+                                 "info"),
+                        progress("入库进度", stats["organized"],
+                                 stats["total"], stats["organized_pct"],
+                                 "success")]},
+                    div(kw_chips(res), "mt-3"),
+                ]
+                extra = ([] if stats["s0_total_known"]
+                         else [chip("总数待首次运行确认", "warning")])
+                panel = [card(res_header(res, extra), body)]
+                if not mine:
+                    panel.append(alert(
+                        "暂无文件记录，运行一轮后这里显示下载/入库文件。"))
+                else:
+                    ep_cards = []
+                    for r in mine[:60]:
+                        s0 = (f"S00E{r['s0_episode']:02d}"
+                              if r.get("s0_episode") else "S00E??")
+                        ep_name = r.get("ep_title") or (
+                            f"第{r.get('period')}期"
+                            f"{r.get('extra_type') or ''}")
+                        lines = []
+                        if r.get("title"):
+                            lines.append(
+                                f"源种子：{r['title']}"
+                                + (f"（{r['site_name']}）"
+                                   if r.get("site_name") else ""))
+                        if r.get("hash"):
+                            lines.append(f"Hash：{r['hash']}")
+                        for f in r.get("files") or []:
+                            lines.append(f"下载：{f.get('src')}")
+                            lines.append(
+                                f"入库：{f.get('dst')}"
+                                + (f"（{f.get('mode')}）"
+                                   if f.get("mode") else ""))
+                            if f.get("dst2"):
+                                lines.append(f"第二链接：{f['dst2']}")
+                        ep_cards.append({
+                            "component": "VCol",
+                            "props": {"cols": 12, "sm": 6, "lg": 4},
+                            "content": [card(None, [
+                                div([chip(s0, "primary"),
+                                     chip(status_label(r),
+                                          status_color.get(
+                                              r.get("status")))]
+                                    + ([chip(r["extra_type"])]
+                                       if r.get("extra_type") else [])),
+                                div([span(ep_name)],
+                                    "text-subtitle-2 mt-1"),
+                                *[div([span(line)],
+                                      "text-caption "
+                                      "text-medium-emphasis text-break")
+                                  for line in lines],
+                            ], cls="h-100")]})
+                    panel.append(card(
+                        [span(f"文件列表（{len(mine)}）")],
+                        [{"component": "VRow", "content": ep_cards}],
+                        cls=""))
+                    if len(mine) > 60:
+                        panel.append(alert(
+                            f"仅展示前 60 项，共 {len(mine)} 项，"
+                            "完整记录见 API /records。"))
+                right_items.append({
+                    "component": "VWindowItem",
+                    "props": {"value": res["key"]}, "content": panel})
+            files_tab = [{"component": "VRow", "content": [
+                left_panel(f"资源列表（{len(self._resources)}）",
+                           "_files_resource", left_items),
+                right_panel("_files_resource", right_items)]}]
 
-        # ---- 订阅活动 ----
+        # ---- 订阅活动：分类页签（带计数）+ 按日分组时间线卡片 ----
+        type_color = {"error": "error", "linked": "success",
+                      "download_completed": "success",
+                      "download_added": "info", "pending": "warning",
+                      "search": "primary", "run": "primary",
+                      "exists": None, "skipped": None}
+
         def timeline(evts):
             if not evts:
-                return [{"component": "VAlert", "props": {
-                    "type": "info", "variant": "tonal",
-                    "text": "暂无活动记录，运行一轮后这里显示搜索/下载/入库过程。"}}]
+                return [alert(
+                    "暂无此类活动记录，运行一轮后这里显示"
+                    "搜索/下载/入库过程。")]
             out = []
+            if len(evts) > 200:
+                out.append(alert(
+                    f"仅展示最近 200 条，共 {len(evts)} 条，"
+                    "完整记录见 API /events。"))
             for group in group_events_by_date(evts[-200:]):
-                out.append({"component": "div", "content": [
-                    span(group["label"])]})
                 items = []
                 for ev in group["events"]:
                     when = _dt.datetime.fromtimestamp(
                         ev.get("ts", 0)).strftime("%H:%M")
-                    body = [span(f"{when}　{ev.get('type_label')}　"
-                                 f"{ev.get('title')}")]
-                    if ev.get("resource_title"):
-                        body.append(chip(ev["resource_title"]))
-                    for line in str(ev.get("detail") or "").split("\n"):
-                        if line:
-                            body.append({"component": "div",
-                                         "content": [span(line)]})
+                    body = [div(
+                        [chip(when),
+                         chip(ev.get("type_label"),
+                              type_color.get(ev.get("type")))]
+                        + ([chip(ev["resource_title"])]
+                           if ev.get("resource_title") else [])),
+                        div([span(ev.get("title") or "")],
+                            "text-subtitle-2 mt-1")]
+                    body.extend(
+                        div([span(line)],
+                            "text-caption text-medium-emphasis text-break")
+                        for line in str(ev.get("detail") or "").split("\n")
+                        if line)
                     items.append({"component": "VTimelineItem", "props": {
-                        "dot-color": ("error" if ev.get("type") == "error"
-                                      else "success" if ev.get("type") == "linked"
-                                      else "primary"),
+                        "dot-color": (type_color.get(ev.get("type"))
+                                      or "primary"),
                         "size": "small"},
                         "content": body})
-                out.append({"component": "VTimeline",
-                            "props": {"side": "end", "density": "compact"},
-                            "content": items})
+                out.append(card(
+                    [span(group["label"]),
+                     chip(f"{len(group['events'])} 条", "primary")],
+                    [{"component": "VTimeline",
+                      "props": {"side": "end", "density": "compact"},
+                      "content": items}]))
             return out
 
-        activity_filters = [("all", "全部事件", None),
+        activity_filters = [("all", "全部", None),
                             ("search", "搜索", {"search", "run"}),
                             ("download", "下载",
                              {"download_added", "download_completed"}),
                             ("linked", "入库", {"linked", "exists"}),
                             ("pending", "待确认", {"pending"}),
                             ("error", "错误", {"error"})]
-        activity_tab = [{"component": "VTabs",
-                         "props": {"model": "_activity_tab"}, "content": [
-            {"component": "VTab", "props": {"value": key},
-             "content": [span(label)]} for key, label, _ in activity_filters]},
+        filtered = {key: (events if types is None else
+                          [e for e in events if e.get("type") in types])
+                    for key, _, types in activity_filters}
+        activity_tab = [
+            card(None, [
+                {"component": "VTabs",
+                 "props": {"model": "_activity_tab", "color": "primary"},
+                 "content": [
+                    {"component": "VTab", "props": {"value": key},
+                     "content": [span(f"{label}（{len(filtered[key])}）")]}
+                    for key, label, _ in activity_filters]}]),
             {"component": "VWindow", "props": {"model": "_activity_tab"},
              "content": [
                 {"component": "VWindowItem", "props": {"value": key},
-                 "content": timeline(
-                     events if types is None else
-                     [e for e in events if e.get("type") in types])}
-                for key, _, types in activity_filters]}]
+                 "content": timeline(filtered[key])}
+                for key, _, _ in activity_filters]}]
 
-        # ---- 纳入管理 ----
-        managed_rows = [{"title": r["title"], "source": r["source"],
-                         "season": r["season"],
-                         "include": "、".join(r["include"]),
-                         "exclude": "、".join(r["exclude"]),
-                         "enabled": "启用" if r["enabled"] else "停用"}
-                        for r in self._resources]
-        manage_tab = [
-            {"component": "VAlert", "props": {"type": "info",
-             "variant": "tonal",
-             "text": f"记录 {len(records)} 条，待确认 {len(pending)} 条"
-                     "（待确认可用 API /pending/map 手动映射 S0 集号）"}},
-            {"component": "VDataTableVirtual", "props": {
-                "headers": [{"title": "纳入管理资源", "key": "title"},
-                            {"title": "来源", "key": "source"},
-                            {"title": "默认季", "key": "season"},
-                            {"title": "包含关键字", "key": "include"},
-                            {"title": "排除关键字", "key": "exclude"},
-                            {"title": "状态", "key": "enabled"}],
-                "items": managed_rows, "height": 300, "density": "compact",
-                "fixed-header": True, "hover": True}}]
+        # ---- 纳入管理：左资源列表 / 右规则摘要（与配置页一致）----
+        if not self._resources:
+            manage_tab = [alert(
+                "尚未纳入管理资源：到配置页「资源管理」打开订阅的"
+                "「纳入管理」开关，或用 TMDB 搜索添加。", "warning")]
+        else:
+            left_items, right_items = [], []
+            for res in self._resources:
+                stats = stats_by_key[res["key"]]
+                src = "订阅" if res["source"] == "sub" else "手动添加"
+                left_items.append({
+                    "key": res["key"],
+                    "dot": "●" if res["enabled"] else "○",
+                    "title": res["title"],
+                    "sub": (f"{src} · S{res['season']:02d} · "
+                            f"{'、'.join(res['include'][:4]) or '全收'}")})
+                body = [
+                    {"component": "VRow", "content": [
+                        tile("已发现", stats["discovered"], cols=4, md=4),
+                        tile("已入库", stats["organized"], "success",
+                             cols=4, md=4),
+                        tile("待确认", stats["pending"],
+                             "warning" if stats["pending"] else None,
+                             cols=4, md=4)]},
+                    {"component": "VRow", "props": {"class": "mt-1"},
+                     "content": [progress(
+                         "入库进度", stats["organized"], stats["total"],
+                         stats["organized_pct"], "success")]},
+                    div(kw_chips(res), "mt-3"),
+                    div([span("目录")],
+                        "text-caption text-medium-emphasis mt-3"),
+                    div([span("下载目录："
+                              + (res["download_dir"] or "使用全局配置"))],
+                        "text-body-2 text-break"),
+                    div([span("入库目录："
+                              + (res["library_dir"] or "使用全局配置"))],
+                        "text-body-2 text-break"),
+                    div([span(f"搜索词：{res['keyword'] or res['title']}"
+                              f" · 默认季 S{res['season']:02d}")],
+                        "text-body-2"),
+                ]
+                panel = [card(res_header(res), body)]
+                mine_pending = [p for p in pending
+                                if p.get("sub_id") == res["key"]]
+                if mine_pending:
+                    panel.append(card(
+                        [span("待确认"), chip(f"{len(mine_pending)} 条",
+                                              "warning")],
+                        [div([chip(
+                            f"S00E{p['s0_episode']:02d}"
+                            if p.get("s0_episode") else "S00E??",
+                            "warning"),
+                            span(p.get("ep_title") or p.get("title")
+                                 or "")], "mb-1")
+                         for p in mine_pending[:20]]
+                        + [div([span(
+                            "可用 API /pending/map 手动映射 S0 集号。")],
+                            "text-caption text-medium-emphasis mt-2")],
+                        cls=""))
+                right_items.append({
+                    "component": "VWindowItem",
+                    "props": {"value": res["key"]}, "content": panel})
+            manage_tab = [
+                alert(f"记录 {len(records)} 条，待确认 {len(pending)} 条。"
+                      "规则修改在配置页「资源管理」：左侧选资源，"
+                      "右侧改关键字/默认季/目录后保存。"),
+                {"component": "VRow", "content": [
+                    left_panel(f"资源列表（{len(self._resources)}）",
+                               "_manage_resource", left_items),
+                    right_panel("_manage_resource", right_items)]}]
 
-        return [{"component": "VTabs", "props": {"model": "_page_tab"},
+        return [overview,
+                {"component": "VTabs",
+                 "props": {"model": "_page_tab", "color": "primary"},
                  "content": [
                     {"component": "VTab", "props": {"value": "files"},
                      "content": [span("文件统计")]},
                     {"component": "VTab", "props": {"value": "activity"},
                      "content": [span(f"订阅活动（{len(events)}）")]},
                     {"component": "VTab", "props": {"value": "manage"},
-                     "content": [span("纳入管理")]}]},
+                     "content": [span(
+                         f"纳入管理（{len(self._resources)}）")]}]},
                 {"component": "VWindow", "props": {"model": "_page_tab"},
                  "content": [
                     {"component": "VWindowItem", "props": {"value": "files"},

@@ -653,3 +653,34 @@ def check_torrent_url(url: str, site_domain: str = "") -> bool:
         if host != domain and not host.endswith("." + domain):
             return False
     return True
+
+
+def sync_managed_form(resources: list[dict], subs_by_id: dict,
+                      config: dict) -> list[dict] | None:
+    """v1.5.0 左右分栏表单回写：以每订阅的 res_sub<id>_managed 开关为准。
+
+    返回 None 表示 config 里没有新表单字段（旧表单/普通 init），
+    调用方走旧 managed_subs 同步路径。勾选新订阅时用其面板字段
+    （关键字/季等）建资源；取消勾选移除；手动资源走 delete 开关。
+    """
+    managed_keys = {k for k in config
+                    if k.startswith("res_sub") and k.endswith("_managed")}
+    if not managed_keys:
+        return None
+    by_key = {r["key"]: r for r in resources}
+    out: list[dict] = []
+    for sub_id, info in (subs_by_id or {}).items():
+        key = resource_key(sub_id=sub_id)
+        if not config.get(f"res_{key}_managed"):
+            continue
+        base = by_key.get(key) or migrate_legacy(
+            [sub_id], None, {sub_id: info})[0]
+        out.extend(apply_form_values([base], config))
+    # 已不在订阅列表但仍纳入的订阅资源：保留（订阅被删不丢配置）
+    for res in resources:
+        if res["source"] == "sub" and res["sub_id"] not in (subs_by_id or {}) \
+                and config.get(f"res_{res['key']}_managed"):
+            out.extend(apply_form_values([res], config))
+    custom = [r for r in resources if r["source"] != "sub"]
+    out.extend(apply_form_values(custom, config))
+    return out

@@ -88,3 +88,34 @@ def test_apply_form_values():
     out = apply_form_values(res, config)
     assert len(out) == 1 and out[0]["include"] == ["花絮", "纯享"]
     assert out[0]["season"] == 5 and out[0]["enabled"] is False
+
+
+from core import sync_managed_form
+
+SUBS = {35: {"title": "现在就出发", "year": "2023", "season": 4,
+             "tmdb_id": 231620},
+        36: {"title": "哈哈哈哈哈", "year": "2026", "season": 1,
+             "tmdb_id": 999}}
+
+
+def test_sync_managed_form_toggle_on_new_sub():
+    # 勾选此前未纳入的订阅：用其面板字段直接建资源（联动修复核心）
+    config = {"res_sub35_managed": True, "res_sub36_managed": True,
+              "res_sub36_include": ["花絮", "纯享"],
+              "res_sub36_season": "2", "res_sub36_enabled": True}
+    out = sync_managed_form([], SUBS, config)
+    assert [r["key"] for r in out] == ["sub35", "sub36"]
+    assert out[1]["include"] == ["花絮", "纯享"]
+    assert out[1]["season"] == 2
+
+
+def test_sync_managed_form_toggle_off_removes():
+    existing = [normalize_resource({"sub_id": 35, "title": "现在就出发"}),
+                normalize_resource({"tmdb_id": 9, "title": "手动"})]
+    config = {"res_sub35_managed": False}
+    out = sync_managed_form(existing, SUBS, config)
+    assert [r["key"] for r in out] == ["tmdb9"]
+
+
+def test_sync_managed_form_legacy_none():
+    assert sync_managed_form([], SUBS, {"managed_subs": [35]}) is None
