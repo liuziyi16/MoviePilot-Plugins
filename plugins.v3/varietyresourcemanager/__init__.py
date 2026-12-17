@@ -67,7 +67,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.8.0"
+    plugin_version = "1.9.0"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -1284,6 +1284,12 @@ class VarietyResourceManager(_PluginBase):
              "methods": ["POST"], "auth": "bear", "summary": "更新管理资源规则"},
             {"path": "/resources/delete", "endpoint": self.api_delete_resource,
              "methods": ["POST"], "auth": "bear", "summary": "移除管理资源"},
+            {"path": "/resources/add_selected", "endpoint": self.api_add_selected,
+             "methods": ["POST"], "auth": "bear",
+             "summary": "添加下拉框选中的订阅资源"},
+            {"path": "/ui/state", "endpoint": self.api_ui_state,
+             "methods": ["POST"], "auth": "bear",
+             "summary": "数据页 UI 状态（页签/选中资源/待添加订阅）"},
             {"path": "/search_media", "endpoint": self.api_search_media,
              "methods": ["GET"], "auth": "bear", "summary": "TMDB 剧集搜索"},
             {"path": "/stats", "endpoint": self.api_stats,
@@ -1419,8 +1425,56 @@ class VarietyResourceManager(_PluginBase):
         self._resources = [r for r in self._resources if r["key"] != key]
         self.save_data("managed_resources", self._resources)
         ok = len(self._resources) < before
+        if ok:
+            state = dict(self.get_data("ui_state") or {})
+            if state.get("selected_resource") == key:
+                state["selected_resource"] = (self._resources[0]["key"]
+                                              if self._resources else "")
+                self.save_data("ui_state", state)
         return {"success": ok, "message": "已移除" if ok else "资源不存在",
                 "data": None}
+
+    def api_ui_state(self, tab: Optional[str] = None,
+                     selected_resource: Optional[str] = None,
+                     pending_sub_id: Optional[str] = None) -> dict:
+        """数据页页签 / 左侧选中资源 / 下拉框待添加订阅。
+
+        PageRender 没有 model 回传通道，选中态由按钮点击先存到这里，
+        宿主刷新页面后 get_page 按新状态渲染（tab 切换、左列表选中、
+        下拉框显示当前选中项）。
+        """
+        state = dict(self.get_data("ui_state") or {})
+        if tab is not None:
+            if tab not in ("rules", "stats"):
+                return {"success": False, "message": "未知页签",
+                        "data": state}
+            state["tab"] = tab
+        if selected_resource is not None:
+            state["selected_resource"] = str(selected_resource)
+        if pending_sub_id is not None:
+            state["pending_sub_id"] = str(pending_sub_id)
+        self.save_data("ui_state", state)
+        return {"success": True, "message": "", "data": state}
+
+    def api_add_selected(self) -> dict:
+        """「添加」按钮：把下拉框选中的订阅电视剧纳入管理。"""
+        state = dict(self.get_data("ui_state") or {})
+        raw = str(state.get("pending_sub_id") or "").strip()
+        if not raw:
+            return {"success": False,
+                    "message": "请先在下拉框选择订阅电视剧", "data": None}
+        try:
+            sub_id = int(raw)
+        except (TypeError, ValueError):
+            return {"success": False, "message": "所选订阅无效", "data": None}
+        result = self.api_add_resource(sub_id=sub_id)
+        if result.get("success"):
+            state["pending_sub_id"] = ""
+            added = result.get("data") or {}
+            if added.get("key"):
+                state["selected_resource"] = added["key"]
+            self.save_data("ui_state", state)
+        return result
 
     def api_stats(self) -> dict:
         records = list((self.get_data("records") or {}).values())
@@ -1582,15 +1636,16 @@ class VarietyResourceManager(_PluginBase):
         return form, defaults
 
     def get_page(self) -> list[dict]:
-        """详情页：资源管理（v1.7.0 点击即生效）+ 文件统计。
+        """详情页（v1.9.0）：总览 + tab 页签（资源配置规则 / TMDB 资源情况）。
 
-        顶部总览条 + 资源折叠面板（点资源展开统计与集列表，
-        点集展开下载/入库详情）。
-        v1.6.0：查 MP 前端 PageRender 源码确认，数据页渲染器
-        不做 props.model 绑定（原样透传 props），VTabs/VWindow
-        共用 model 在数据页根本不联动——点击左列表右栏不动。
-        折叠面板是无受控状态组件，展开/收起由组件内部维护，
-        在 PageRender 下可靠交互，故数据页改用它。
+        PageRender 只透传 props、不做 model 双向绑定（见 MP 前端
+        PageRender.vue），VTabs/VSelect 选中值无法回传插件。故页签、
+        订阅下拉选中、左侧资源选中都用「按钮点击 → 调 API 存 ui_state
+        → 宿主自动刷新页面」实现，视觉上仍是 tab + 下拉框 + 左列表右详情：
+        - 页签：资源配置规则 / TMDB 资源 · 每集下载与入库情况；
+        - 规则页签：上方下拉框选订阅剧 + 添加；下方左列资源名、
+          右侧显示所选资源的规则（启停/默认季/关键字/移除），点击即生效；
+        - 统计页签：按规则到 TMDB Season 0 查到的每集下载与入库情况。
         """
         records = list((self.get_data("records") or {}).values())
         pending = self.get_data("pending") or []
@@ -1598,6 +1653,14 @@ class VarietyResourceManager(_PluginBase):
         stats_by_key = {r["key"]: resource_stats(r, records,
                                                   totals.get(r["key"]))
                         for r in self._resources}
+        ui = dict(self.get_data("ui_state") or {})
+        tab = ui.get("tab") if ui.get("tab") in ("rules", "stats") else "rules"
+        res_keys = [r["key"] for r in self._resources]
+        selected_key = ui.get("selected_resource") or ""
+        if selected_key not in res_keys:
+            selected_key = res_keys[0] if res_keys else ""
+        selected_res = next((r for r in self._resources
+                             if r["key"] == selected_key), None)
 
         # ---- 通用小组件（与 get_form 资源管理页一致的风格）----
         def span(text):
@@ -1709,6 +1772,49 @@ class VarietyResourceManager(_PluginBase):
             tile("记录总数", len(records)),
         ]}])
 
+        # ---- 数据页交互按钮 / 页签条 ----
+        # PageRender events.click={api,method,params}：点击调插件 API
+        # 后宿主自动重新拉取本页（handleAction），params 为服务端静态值，
+        # 故每个按钮/页签/下拉项的参数在此算好；选中态存 ui_state。
+        def api_btn(text, path, params, color="primary",
+                    variant="tonal", size="small", extra_props=None):
+            props = {"variant": variant, "size": size, "class": "ma-1"}
+            if color:
+                props["color"] = color
+            if extra_props:
+                props.update(extra_props)
+            return {"component": "VBtn", "text": text, "props": props,
+                    "events": {"click": {
+                        "api": f"plugin/VarietyResourceManager{path}",
+                        "method": "post", "params": params}}}
+
+        def tab_btn(label, key):
+            active = tab == key
+            props = {
+                "variant": "text", "class": "text-none px-4",
+                "ripple": False,
+                "style": "border-radius:0;border-bottom:2px solid "
+                         + ("rgb(var(--v-theme-primary))" if active
+                            else "transparent"),
+            }
+            if active:
+                props["color"] = "primary"
+            return {"component": "VBtn", "text": label, "props": props,
+                    "events": {"click": {
+                        "api": "plugin/VarietyResourceManager/ui/state",
+                        "method": "post", "params": {"tab": key}}}}
+
+        tab_bar = {"component": "div", "props": {"class": "mb-3"},
+                   "content": [
+                       {"component": "div",
+                        "props": {"class": "d-flex align-center flex-wrap"},
+                        "content": [
+                            tab_btn("资源配置规则", "rules"),
+                            tab_btn("TMDB 资源 · 每集下载与入库情况",
+                                    "stats"),
+                        ]},
+                       {"component": "VDivider"}]}
+
         # ---- 文件统计：左选资源 → 右选集（TMDB S0 按关键字规则
         # 过滤）→ 集详情；未获取的集也列出（v1.5.1）----
         def record_lines(r):
@@ -1744,11 +1850,13 @@ class VarietyResourceManager(_PluginBase):
 
         if not self._resources:
             files_tab = [alert(
-                "尚未纳入管理资源：请在上方「一、资源配置规则」里"
-                "从当前订阅点击「添加」。", "warning")]
+                "尚未纳入管理资源：请在「资源配置规则」页签的上方"
+                "下拉框选择订阅电视剧并点击「添加」。", "warning")]
         else:
             res_panels = []
-            for res in self._resources:
+            # 规则页签不查 TMDB（避免每资源回源拖慢打开速度），
+            # 仅统计页签渲染时构建集列表。
+            for res in (self._resources if tab == "stats" else []):
                 mine = [r for r in records
                         if r.get("sub_id") == res["key"]]
                 episodes, s0_stale = self._specials_cached(res)
@@ -1912,50 +2020,19 @@ class VarietyResourceManager(_PluginBase):
                  "content": res_panels}]
 
 
-        # ---- v1.7.0 资源管理（数据页点击即生效）----
-        # PageRender events.click={api,method,params}：点击调
-        # 插件 API 后宿主自动重新拉取本页（handleAction），
-        # params 为服务端静态值，故每按钮参数在此算好。
-        # v1.8.0 全按钮化：所有资源规则（增删、启停、季、关键字）
-        # 都是点击调 API 即保存生效。自由文本已从插件中移除：
-        # 搜索词默认用剧名，入库/下载目录为配置页全局项，剧名子目录自动建。
-        def api_btn(text, path, params, color="primary",
-                    variant="tonal", size="small"):
-            return {"component": "VBtn", "text": text,
-                    "props": {"color": color, "variant": variant,
-                              "size": size, "class": "ma-1"},
-                    "events": {"click": {
-                        "api": f"plugin/VarietyResourceManager{path}",
-                        "method": "post", "params": params}}}
-
-        subs_by_id, _subs_ok = self._subs_by_id()
+        # ---- v1.9.0 规则页签：下拉框选订阅添加 + 左资源列表 / 右规则 ----
+        subs_by_id, subs_ok = self._subs_by_id()
         managed_keys = {r["key"] for r in self._resources}
-        add_rows = []
-        for sub_id, info in subs_by_id.items():
-            if resource_key(sub_id=sub_id) in managed_keys:
-                continue
-            add_rows.append({"component": "VRow",
-                             "props": {"class": "align-center"},
-                             "content": [
-                {"component": "VCol", "props": {"cols": 8},
-                 "content": [div([span(
-                     f"{info['title']} S{info['season'] or 1:02d}")])]},
-                {"component": "VCol",
-                 "props": {"cols": 4, "class": "text-right"},
-                 "content": [api_btn(
-                     "添加", "/resources/add", {"sub_id": sub_id},
-                     variant="flat")]},
-            ]})
-        manage_body = [
-            alert("各资源配置规则点击即保存生效，下一轮运行按新规则执行。"
-                  "搜索词默认用剧名；下载/入库目录在「设置」页全局配置，"
-                  "每剧自动建同名子目录。", "info"),
-            div([span("① 从订阅添加（点击即加入下方资源列表）")],
-                "text-subtitle-2 mb-1"),
-        ]
-        manage_body += add_rows or [div(
-            [span("当前订阅已全部纳入管理。")],
-            "text-caption text-medium-emphasis")]
+        pending_raw = str(ui.get("pending_sub_id") or "").strip()
+        try:
+            pending_id = int(pending_raw) if pending_raw else None
+        except (TypeError, ValueError):
+            pending_id = None
+        pending_info = (subs_by_id.get(pending_id)
+                        if pending_id is not None else None)
+        pending_managed = (pending_id is not None
+                           and resource_key(sub_id=pending_id)
+                           in managed_keys)
 
         def kw_toggle_row(res, field_name, label, color):
             cur = list(res[field_name])
@@ -1973,8 +2050,10 @@ class VarietyResourceManager(_PluginBase):
                         "text-caption text-medium-emphasis mt-2"),
                     div(btns)]
 
-        res_manage_panels = []
-        for res in self._resources:
+        def res_rules_panel(res):
+            if res is None:
+                return alert("请在左侧选择资源。", "info")
+            stat = stats_by_key.get(res["key"]) or {}
             body = [
                 div([
                     api_btn("停用" if res["enabled"] else "启用",
@@ -2002,33 +2081,176 @@ class VarietyResourceManager(_PluginBase):
                                   "success")
             body += kw_toggle_row(res, "exclude", "排除关键字",
                                   "error")
-            res_manage_panels.append({
-                "component": "VExpansionPanel",
-                "props": {"value": "manage_" + res["key"]},
-                "content": [
-                    {"component": "VExpansionPanelTitle",
-                     "content": [div([
-                         span(f"{'●' if res['enabled'] else '○'} "
-                              f"{res['title']} S{res['season']:02d}　"),
-                         chip("管理中" if res["enabled"] else "已停用",
-                              "success" if res["enabled"]
-                              else "warning")])]},
-                    {"component": "VExpansionPanelText",
-                     "content": body}]})
-        if res_manage_panels:
-            manage_body.append(div(
-                [span(f"② 资源列表（{len(self._resources)}），"
-                      "点资源展开规则，按钮点击即保存生效")],
-                "text-subtitle-2 mt-3 mb-2"))
-            manage_body.append(
-                {"component": "VExpansionPanels",
-                 "props": {"variant": "accordion"},
-                 "content": res_manage_panels})
-        manage_card = card([span("一、资源配置规则（点击即保存生效）")],
-                           manage_body)
+            body.append(div([
+                span(f"搜索词：{res['title']}（默认用剧名）　"
+                     f"TMDB：{res['tmdb_id'] or '未绑定'}　"
+                     f"已入库 {stat.get('organized', 0)}/"
+                     f"{stat.get('total', 0)}")],
+                "text-caption text-medium-emphasis mt-3"))
+            return card(res_header(res), body, cls="h-100")
 
-        # 文件统计页：按上面规则到 TMDB Season 0 查对应资源，
-        # 展示每集的下载 / 入库情况。
-        files_card = card(
-            [span("二、TMDB 资源 · 每集下载与入库情况")], files_tab, cls="")
-        return [overview, manage_card, files_card]
+        # 下拉框：VMenu activator="parent" 把父 div 变成激活器（Vuetify 3
+        # 原生支持），点击弹出所有订阅电视剧；选中项通过 API 存 ui_state，
+        # 刷新后下拉框显示当前选中，再点「添加」提交。
+        pick_rows = []
+        subs_sorted = sorted(
+            subs_by_id.items(),
+            key=lambda kv: (str((kv[1] or {}).get("title") or ""), kv[0]))
+        for sub_id, info in subs_sorted:
+            title = (info or {}).get("title") or f"订阅 {sub_id}"
+            season = (info or {}).get("season") or 1
+            label = f"{title} · 第{season}季"
+            if resource_key(sub_id=sub_id) in managed_keys:
+                pick_rows.append({
+                    "component": "VBtn",
+                    "text": label + "（已纳入）",
+                    "props": {"variant": "text", "block": True,
+                              "class": "text-none justify-start",
+                              "disabled": True, "ripple": False}})
+                continue
+            picked = sub_id == pending_id
+            props = {"variant": "tonal" if picked else "text",
+                     "block": True, "ripple": False,
+                     "class": "text-none justify-start"}
+            if picked:
+                props["color"] = "primary"
+            pick_rows.append({
+                "component": "VBtn",
+                "text": ("✓ " if picked else "") + label,
+                "props": props,
+                "events": {"click": {
+                    "api": "plugin/VarietyResourceManager/ui/state",
+                    "method": "post",
+                    "params": {"pending_sub_id": str(sub_id)}}}})
+
+        if pending_info is not None:
+            season = pending_info.get("season") or 1
+            selector_text = (f"{pending_info.get('title') or '订阅'}"
+                             f" · 第{season}季"
+                             + ("（已纳入管理）" if pending_managed else ""))
+            selector_cls = "text-body-2"
+        else:
+            selector_text = "请选择要添加的订阅电视剧…"
+            selector_cls = "text-body-2 text-medium-emphasis"
+
+        menu = {
+            "component": "VMenu",
+            "props": {"activator": "parent", "location": "bottom start",
+                      "close-on-content-click": True},
+            "content": [
+                {"component": "VCard", "props": {"class": "pa-1"},
+                 "content": [
+                     {"component": "div",
+                      "props": {"style": "max-height: 340px; min-width: 280px;"
+                                         " max-width: 440px; overflow-y: auto;"
+                                         " padding: 4px;"},
+                      "content": pick_rows or [div(
+                          [span("暂无订阅电视剧")],
+                          "text-caption text-medium-emphasis pa-3")]}]}]}
+        selector_box = {
+            "component": "div",
+            "props": {"class": "d-flex align-center justify-space-between "
+                               "px-3 py-2 rounded border",
+                      "style": "cursor: pointer; min-height: 44px;"},
+            "content": [
+                menu,
+                {"component": "div",
+                 "props": {"class": "flex-grow-1 " + selector_cls},
+                 "content": [span(selector_text)]},
+                {"component": "span", "text": "▾",
+                 "props": {"class": "text-medium-emphasis ml-2"}},
+            ]}
+
+        add_bar = []
+        if not subs_ok:
+            add_bar.append(alert(
+                "读取订阅失败，暂时无法添加；请稍后刷新重试。", "warning"))
+        elif not subs_by_id:
+            add_bar.append(alert(
+                "当前没有订阅电视剧，请先在 MP 中订阅剧集。", "warning"))
+        else:
+            can_add = pending_info is not None and not pending_managed
+            btns = [api_btn(
+                "添加", "/resources/add_selected", {}, variant="flat",
+                extra_props={"disabled": not can_add})]
+            if pending_id is not None:
+                btns.append(api_btn("取消选择", "/ui/state",
+                                    {"pending_sub_id": ""},
+                                    color=None, variant="text"))
+            btns.append(chip(f"共 {len(subs_by_id)} 个订阅"))
+            add_bar.append({
+                "component": "VRow", "props": {"class": "align-center ga-2"},
+                "content": [
+                    {"component": "VCol", "props": {"cols": 12, "md": 8},
+                     "content": [selector_box]},
+                    {"component": "VCol", "props": {"cols": 12, "md": 4},
+                     "content": [div(btns,
+                                     "d-flex align-center flex-wrap")]},
+                ]})
+
+        rules_body = [
+            alert("资源配置规则点击即保存生效，下一轮运行按新规则执行。"
+                  "搜索词默认用剧名；下载/入库目录在「设置」页全局配置，"
+                  "每剧自动建同名子目录。", "info"),
+            div([span("添加管理资源")], "text-subtitle-2 mb-2"),
+            *add_bar,
+            div([span(f"资源列表（{len(self._resources)}）　"
+                      "左侧选择资源，右侧查看并调整规则")],
+                "text-subtitle-2 mt-4 mb-2"),
+        ]
+        if not self._resources:
+            rules_body.append(alert(
+                "尚未纳入管理资源：请在上方下拉框选择订阅电视剧，"
+                "再点击「添加」。", "info"))
+        else:
+            left_items = []
+            for res in self._resources:
+                active = res["key"] == selected_key
+                stat = stats_by_key.get(res["key"]) or {}
+                props = {"variant": "tonal" if active else "text",
+                         "block": True, "ripple": False,
+                         "class": "text-none justify-start mb-1 px-3",
+                         "rounded": "lg"}
+                if active:
+                    props["color"] = "primary"
+                left_items.append({
+                    "component": "VBtn", "props": props,
+                    "events": {"click": {
+                        "api": "plugin/VarietyResourceManager/ui/state",
+                        "method": "post",
+                        "params": {"selected_resource": res["key"]}}},
+                    "content": [
+                        {"component": "div",
+                         "props": {"class": "text-left py-1"},
+                         "content": [
+                             div([span(
+                                 f"{'●' if res['enabled'] else '○'} "
+                                 f"{res['title']} S{res['season']:02d}")],
+                                 "text-subtitle-2 font-weight-medium"),
+                             div([span(
+                                 f"{'订阅' if res['source'] == 'sub' else '手动'}"
+                                 f" · {'启用' if res['enabled'] else '停用'}"
+                                 f" · 已入库 {stat.get('organized', 0)}/"
+                                 f"{stat.get('total', 0)}")],
+                                 "text-caption text-medium-emphasis")]}]})
+            left = {
+                "component": "VCard", "props": {"variant": "outlined",
+                                                "class": "h-100"},
+                "content": [
+                    {"component": "VCardText", "props": {"class": "pa-2"},
+                     "content": left_items}]}
+            rules_body.append({
+                "component": "VRow", "props": {"class": "mt-1"},
+                "content": [
+                    {"component": "VCol", "props": {"cols": 12, "md": 4},
+                     "content": [left]},
+                    {"component": "VCol", "props": {"cols": 12, "md": 8},
+                     "content": [res_rules_panel(selected_res)]},
+                ]})
+
+        if tab == "stats":
+            # 统计页签：按规则到 TMDB Season 0 查对应资源，
+            # 展示每集的下载 / 入库情况。
+            return [overview, tab_bar, card(
+                [span("TMDB 资源 · 每集下载与入库情况")], files_tab)]
+        return [overview, tab_bar, card(None, rules_body, cls="")]
