@@ -53,7 +53,7 @@ def _walk(node):
             yield from _walk(value)
 
 
-def test_get_page_left_right_layout_and_empty_state():
+def test_get_page_tabs_layout_and_empty_state():
     mod = _load_plugin()
     from varietyresourcemanager.core import make_event, normalize_resource
     plugin = mod.VarietyResourceManager()
@@ -65,6 +65,13 @@ def test_get_page_left_right_layout_and_empty_state():
         "key": "tmdb1", "title": "手动剧", "season": 1, "source": "manual",
         "enabled": False, "include": [], "exclude": []})
     plugin._resources = [res, res2]
+    subs = {
+        35: {"title": "现在就出发", "year": "2023", "season": 4,
+             "tmdb_id": 231620, "sites": None, "downloader": ""},
+        36: {"title": "新综艺", "year": "2024", "season": 1,
+             "tmdb_id": 999, "sites": None, "downloader": ""},
+    }
+    plugin._subs_by_id = lambda: (subs, True)
     now = int(time.time())
     plugin._data = {
         "records": {
@@ -94,53 +101,145 @@ def test_get_page_left_right_layout_and_empty_state():
                    make_event("linked", res, "已入库", ts=now),
                    make_event("error", res, "出错", ts=now - 90000)],
     }
+
+    # ---- 默认：资源配置规则页签（左资源列表 + 右所选规则 + 订阅下拉）----
     page = plugin.get_page()
     text = json.dumps(page, ensure_ascii=False)
-    for needle in ("一、资源配置规则", "二、TMDB 资源", "每集下载与入库情况",
-                   "记录总数", "下载：已下载", "入库：已入库", "下载：未下载",
-                   "资源列表（2）", "S00E189", "入库进度", "管理中资源",
-                   # 集列表：规则过滤后 189/190/192，192 未获取，
-                   # 纯享与往季不出现
-                   "集列表（3 集", "S00E192 · 未获取", "未获取：TMDB",
-                   "应获取", "播出 2026-12-01", "源种子：Natural High"):
+    for needle in ("资源配置规则", "TMDB 资源 · 每集下载与入库情况",
+                   "记录总数", "管理中资源", "添加管理资源",
+                   "请选择要添加的订阅电视剧", "共 2 个订阅",
+                   "资源列表（2）", "现在就出发", "新综艺",
+                   "默认季 = 搜索与期号映射用的季"):
         assert needle in text, needle
+    # 统计页签内容不在规则页签出现（页签服务端切换）
+    for gone in ("S00E189", "入库进度", "下载：已下载"):
+        assert gone not in text, gone
     assert "纳入管理（" not in text
     assert "订阅活动" not in text  # v1.5.3 去掉订阅活动页签
-    assert "第4季 第8期纯享" not in text
-    assert "S00E150" not in text
     nodes = list(_walk(page))
-    # v1.6.0 数据页折叠面板：资源 2 个面板、集 3 个面板；
-    # PageRender 不绑定 model，页面不得残留 VTabs/VWindow/model
-    panels = [n for n in nodes if n.get("component") == "VExpansionPanel"]
-    assert [n["props"]["value"] for n in panels] == [
-        "manage_sub35", "manage_tmdb1",
-        "sub35", 189, 190, 192, "tmdb1"]
-    # v1.6.1 数据页即时按钮：events.click 调 API（PageRender 源码机制）
-    btns = [n for n in nodes if n.get("component") == "VBtn"]
-    assert btns and all(
-        n["events"]["click"]["api"].startswith(
-            "plugin/VarietyResourceManager/")
-        and n["events"]["click"]["method"] == "post"
-        and isinstance(n["events"]["click"]["params"], dict)
-        and n.get("text") for n in btns)
-    apis = {(n["events"]["click"]["api"],
-             json.dumps(n["events"]["click"]["params"],
-                        sort_keys=True)) for n in btns}
-    assert any(a.endswith("/resources/delete") and '"sub35"' in prm
-               for a, prm in apis)  # × 移除即时
-    assert any(a.endswith("/resources/update") and '"enabled": false'
-               in prm for a, prm in apis)  # 停用即时
-    assert "资源配置规则" in text and "从订阅添加" in text
-    assert "默认季 = 搜索与期号映射用的季" in text
     assert not any(n.get("component") in ("VTabs", "VWindow")
                    for n in nodes)
     assert not any("model" in n.get("props", {}) for n in nodes)
     assert not any(n.get("component") == "VDataTableVirtual" for n in nodes)
-    # 空状态不崩
+    # 下拉框：VMenu activator=parent（Vuetify 3 原生）× 订阅列表按钮
+    menus = [n for n in nodes if n.get("component") == "VMenu"]
+    assert menus and menus[0]["props"].get("activator") == "parent"
+    # 点击事件全是调插件 API 的 POST（PageRender 源码机制）
+    clickable = [n for n in nodes if n.get("component") == "VBtn"
+                 and n.get("events", {}).get("click")]
+    assert clickable
+    for btn in clickable:
+        click = btn["events"]["click"]
+        assert click["api"].startswith("plugin/VarietyResourceManager/")
+        assert click["method"] == "post"
+        assert isinstance(click["params"], dict)
+        assert btn.get("text") or btn.get("content"), btn
+    apis = {(n["events"]["click"]["api"],
+             json.dumps(n["events"]["click"]["params"],
+                        sort_keys=True)) for n in clickable}
+    # 页签切换
+    assert any(a.endswith("/ui/state") and '"tab": "stats"' in prm
+               for a, prm in apis)
+    # 下拉框选项：已纳入的禁用，未纳入的点击存待添加订阅
+    assert any(a.endswith("/ui/state") and '"pending_sub_id": "36"' in prm
+               for a, prm in apis)
+    disabled_rows = [n for n in nodes if n.get("component") == "VBtn"
+                     and n.get("props", {}).get("disabled")
+                     and "已纳入" in (n.get("text") or "")]
+    assert disabled_rows
+    # 「添加」按钮走 /resources/add_selected；未选订阅时禁用
+    add_btns = [n for n in nodes if n.get("component") == "VBtn"
+                and n.get("text") == "添加"]
+    assert add_btns and add_btns[0]["props"].get("disabled")
+    assert add_btns[0]["events"]["click"]["api"].endswith(
+        "/resources/add_selected")
+    # 左侧列表选资源调 /ui/state；默认选中第一条，右侧只渲染该资源规则
+    assert any(a.endswith("/ui/state")
+               and '"selected_resource": "tmdb1"' in prm
+               for a, prm in apis)
+    assert any(a.endswith("/resources/delete") and '"sub35"' in prm
+               for a, prm in apis)
+    assert any(a.endswith("/resources/update") and '"enabled": false'
+               in prm for a, prm in apis)
+    assert not any(a.endswith("/resources/delete")
+                   and '"tmdb1"' in prm for a, prm in apis)
+
+    # 选另一个资源后，右侧显示其规则（停用资源显示启用按钮）
+    assert plugin.api_ui_state(selected_resource="tmdb1")["success"]
+    page2 = plugin.get_page()
+    text2 = json.dumps(page2, ensure_ascii=False)
+    assert "手动剧" in text2 and "已停用" in text2
+    apis2 = {(n["events"]["click"]["api"],
+              json.dumps(n["events"]["click"]["params"],
+                         sort_keys=True))
+             for n in _walk(page2) if n.get("component") == "VBtn"
+             and n.get("events", {}).get("click")}
+    assert any(a.endswith("/resources/delete") and '"tmdb1"' in prm
+               for a, prm in apis2)
+    assert not any(a.endswith("/resources/delete")
+                   and '"sub35"' in prm for a, prm in apis2)
+
+    # 选中订阅后下拉框显示选中项，「添加」按钮可用
+    plugin.api_ui_state(pending_sub_id="36")
+    page3 = plugin.get_page()
+    text3 = json.dumps(page3, ensure_ascii=False)
+    assert "新综艺 · 第1季" in text3
+    add_btns3 = [n for n in _walk(page3)
+                 if n.get("component") == "VBtn"
+                 and n.get("text") == "添加"]
+    assert add_btns3 and not add_btns3[0]["props"].get("disabled")
+
+    # ---- TMDB 资源统计页签 ----
+    plugin.api_ui_state(tab="stats", pending_sub_id="")
+    page4 = plugin.get_page()
+    text4 = json.dumps(page4, ensure_ascii=False)
+    for needle in ("TMDB 资源 · 每集下载与入库情况", "记录总数",
+                   "下载：已下载", "入库：已入库", "下载：未下载",
+                   "资源列表（2）", "S00E189", "入库进度", "S00E192 · 未获取",
+                   "未获取：TMDB", "应获取", "集列表（3 集",
+                   "播出 2026-12-01", "源种子：Natural High"):
+        assert needle in text4, needle
+    assert "第4季 第8期纯享" not in text4
+    assert "S00E150" not in text4
+    panels = [n for n in _walk(page4)
+              if n.get("component") == "VExpansionPanel"]
+    assert [n["props"]["value"] for n in panels] == [
+        "sub35", 189, 190, 192, "tmdb1"]
+
+    # 空状态不崩（规则页签也给出下拉框无订阅提示）
     plugin._resources = []
     plugin._data = {}
-    assert "尚未纳入管理资源" in json.dumps(
-        plugin.get_page(), ensure_ascii=False)
+    plugin._subs_by_id = lambda: ({}, True)
+    empty_text = json.dumps(plugin.get_page(), ensure_ascii=False)
+    assert "尚未纳入管理资源" in empty_text
+    assert "当前没有订阅电视剧" in empty_text
+
+
+def test_ui_state_and_add_selected_api():
+    mod = _load_plugin()
+    plugin = mod.VarietyResourceManager()
+    plugin._resources = []
+    plugin._data = {}
+    plugin._subs_by_id = lambda: ({42: {
+        "title": "测试综艺", "year": "2025", "season": 2,
+        "tmdb_id": 12345, "sites": None, "downloader": ""}}, True)
+    assert not plugin.api_add_selected()["success"]  # 未选订阅
+    state = plugin.api_ui_state(tab="stats", pending_sub_id="42")["data"]
+    assert state["tab"] == "stats" and state["pending_sub_id"] == "42"
+    result = plugin.api_add_selected()
+    assert result["success"], result
+    assert len(plugin._resources) == 1
+    assert plugin._resources[0]["sub_id"] == 42
+    ui = plugin.get_data("ui_state")
+    assert ui["pending_sub_id"] == ""
+    assert ui["selected_resource"] == plugin._resources[0]["key"]
+    # 重复添加：待添加已清空
+    assert not plugin.api_add_selected()["success"]
+    # 非法页签拒绝
+    assert not plugin.api_ui_state(tab="bogus")["success"]
+    # 删除资源后清空选中资源，页面回退为空状态
+    plugin.api_delete_resource(plugin._resources[0]["key"])
+    assert plugin.get_data("ui_state")["selected_resource"] == ""
 
 
 def test_get_form_is_basics_only_v180():
@@ -184,7 +283,7 @@ def test_version_consistent_everywhere():
     # plugin_version / package.v3.json 一致，history 降序且首项即当前版本
     mod = _load_plugin()
     version = mod.VarietyResourceManager.plugin_version
-    assert version == "1.8.1"
+    assert version == "1.9.1"
     entry = json.loads((ROOT / "package.v3.json").read_text())[
         "VarietyResourceManager"]
     assert entry["version"] == version
@@ -267,15 +366,18 @@ def test_form_linkage_and_button_schema_regression():
         assert isinstance(onclick, str) \
             and onclick.startswith("function"), btn
     assert "_dl_check_pending" in buttons[0]["props"]["onclick"]
-    # 数据页即时按钮回归：每资源 ×/启用切换/季±/关键字切换齐全
+    # 数据页即时按钮回归：左侧选中各资源后，右侧 ×/启用/季±/关键字齐全
     plugin._data = {}
-    page = plugin.get_page()
-    pnodes = list(_walk(page))
-    pbtns = [n for n in pnodes if n.get("component") == "VBtn"]
+    plugin._subs_by_id = lambda: ({}, True)
     for key in ("sub35", "tmdb1"):
+        plugin._data["ui_state"] = {"tab": "rules", "selected_resource": key}
+        page = plugin.get_page()
+        pnodes = list(_walk(page))
+        pbtns = [n for n in pnodes if n.get("component") == "VBtn"]
         mine = [b for b in pbtns
-                if b["events"]["click"]["params"].get("key") == key]
-        texts = [b["text"] for b in mine]
+                if b.get("events", {}).get("click", {}).get(
+                    "params", {}).get("key") == key]
+        texts = [b.get("text") for b in mine]
         assert "× 移除管理" in texts, key
         assert any(t in ("启用", "停用") for t in texts), key
         assert "默认季 −" in texts and "默认季 ＋" in texts, key
@@ -284,4 +386,4 @@ def test_form_linkage_and_button_schema_regression():
               b["events"]["click"]["params"]
               or "exclude" in b["events"]["click"]["params"]]
         assert len(kw) >= 20, (key, len(kw))
-    assert not any("model" in n.get("props", {}) for n in pnodes)
+        assert not any("model" in n.get("props", {}) for n in pnodes)
