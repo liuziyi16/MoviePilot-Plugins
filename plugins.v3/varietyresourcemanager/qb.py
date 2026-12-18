@@ -9,10 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 Transport = Callable[[str, str, dict, Optional[bytes]],
                      tuple[int, dict, bytes]]
@@ -176,17 +177,22 @@ class QbClient:
     # ---------- 种子 ----------
     def add_torrent(self, *, url: str = "", content: bytes = b"",
                     save_path: str = "", category: str = "",
-                    tags: str = "") -> Optional[str]:
+                    tags: str = "", paused: bool = False) -> Optional[str]:
         """加种，返回 infohash（解析不出返回空串，失败返回 None）。
 
         M5：qB 200 + "Fails." 也是失败；已知 hash 时加种后查 info
         确认任务存在（查不到且非请求错误 → 视为加种失败，可重试）。
+        v1.9.2：paused=True 以暂停状态加种，便于先选文件再启动（同 MP）。
         """
         data = {"savepath": save_path, "autoTMM": "false"}
         if category:
             data["category"] = category
         if tags:
             data["tags"] = tags
+        if paused:
+            # 同时发新旧字段：qB 4.x 认 paused，5.x 改叫 stopped
+            data["paused"] = "true"
+            data["stopped"] = "true"
         if content:
             status, body = self._authed_request(
                 "POST", "/api/v2/torrents/add", data,
@@ -247,6 +253,47 @@ class QbClient:
             return json.loads(body or b"[]")
         except ValueError:
             return []
+
+    # ---------- 选文件（v1.9.2，参考 MP 下载链的暂停加种→设优先级→启动） ----------
+    def wait_torrent_files(self, info_hash: str, retries: int = 5,
+                           interval: float = 0.5) -> list[dict]:
+        """加种后文件清单可能延迟生成：轮询直到非空或次数用尽。"""
+        for attempt in range(max(1, retries)):
+            files = self.torrent_files(info_hash)
+            if files:
+                return files
+            if attempt + 1 < retries:
+                time.sleep(interval)
+        return []
+
+    def set_file_priority(self, info_hash: str, file_ids: Iterable[int],
+                          priority: int) -> bool:
+        """批量设文件优先级（0=不下载，1=正常）。"""
+        ids = ",".join(str(i) for i in file_ids)
+        if not ids:
+            return True
+        status, _ = self._authed_request(
+            "POST", "/api/v2/torrents/filePrio",
+            {"hash": info_hash, "id": ids, "priority": str(priority)})
+        return status == 200
+
+    def pause_torrent(self, info_hash: str) -> bool:
+        status, _ = self._authed_request(
+            "POST", "/api/v2/torrents/pause", {"hashes": info_hash})
+        return status == 200
+
+    def resume_torrent(self, info_hash: str) -> bool:
+        status, _ = self._authed_request(
+            "POST", "/api/v2/torrents/resume", {"hashes": info_hash})
+        return status == 200
+
+    def delete_torrent(self, info_hash: str, delete_files: bool = False) -> bool:
+        """移除任务；默认不删本地文件（与 MP 删除纪律一致）。"""
+        status, _ = self._authed_request(
+            "POST", "/api/v2/torrents/delete",
+            {"hashes": info_hash,
+             "deleteFiles": "true" if delete_files else "false"})
+        return status == 200
 
     @staticmethod
     def is_complete(info: dict) -> bool:

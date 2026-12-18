@@ -40,6 +40,38 @@ def _num(text: str) -> Optional[int]:
     return _CN_NUM.get(text)
 
 
+_CN_DIGITS = "零一二三四五六七八九"
+
+
+def cn_number(n: int) -> str:
+    """阿拉伯数字 → 中文数字（1-99），范围外原样返回。"""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return str(n)
+    if n <= 0 or n >= 100:
+        return str(n)
+    if n < 10:
+        return _CN_DIGITS[n]
+    if n < 20:
+        return "十" + (_CN_DIGITS[n % 10] if n % 10 else "")
+    return _CN_DIGITS[n // 10] + "十" + (_CN_DIGITS[n % 10] if n % 10 else "")
+
+
+def season_label(season) -> str:
+    """「第N季」的中文数字写法（v1.9.2）。
+
+    站点对「第4季」这种阿拉伯数字搜索常返回 0 条，对「第四季」才有结果，
+    搜索词统一用中文数字；解析侧仍两种都认。
+    """
+    if not season:
+        return ""
+    try:
+        return f"第{cn_number(int(season))}季"
+    except (TypeError, ValueError):
+        return ""
+
+
 @dataclass
 class ExtraInfo:
     """从种子标题+副标题解析出的衍生内容信息。"""
@@ -53,7 +85,9 @@ class ExtraInfo:
 
 _SEASON_RE = re.compile(r"第\s*([0-9一二三四五六七八九十]+)\s*季")
 _PERIOD_RE = re.compile(r"第\s*0*([0-9]+)\s*期\s*(上|下)?")
-_SXX_RE = re.compile(r"[Ss](\d{1,2})[Ee]\d{1,3}")
+_SXX_RE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,3})")
+# 集号区间：E01-E10 / E01~E10 / E01至E10（整季打包的另一种写法）
+_EXX_RANGE_RE = re.compile(r"[Ee](\d{1,3})\s*[-~—至]\s*[Ee]?(\d{1,3})")
 # 「含还有加更+加更+花絮特辑」式打包标注：单种子含多类型内容
 _BUNDLE_RE = re.compile(r"含[^】\]]*(?:\+|＋|、|/)")
 
@@ -107,6 +141,12 @@ def parse_extra(title: str, description: str = "") -> ExtraInfo:
         m = _SXX_RE.search(title or "")
         if m:
             info.season = int(m.group(1))
+    if info.period is None:
+        # v1.9.2：文件名只有 SxxEyy、没有「第N期」时（如整包里的
+        # 「[现在就出发 第四季 花絮特辑]…S04E09…mp4」），用集号当默认季期号
+        m = _SXX_RE.search(title or "")
+        if m:
+            info.period = int(m.group(2))
     haystack = f"{description or ''} {title or ''}"
     for canonical, words in EXTRA_TYPES:
         if any(w in haystack for w in words):
@@ -124,10 +164,12 @@ def parse_extra(title: str, description: str = "") -> ExtraInfo:
             info.extra_type = min(occurrences, key=_distance)[2]
     if info.extra_type is None:
         info.extra_type = info.types_found[0] if info.types_found else None
-    # 合集判定：多期号，或打包标注含多个类型
+    # 合集判定：多期号、打包标注含多个类型，或多集 SxxEyy 打包（v1.9.2）
     distinct_types = {c for _, _, c in _type_occurrences(description or "")}
+    sxx_eps = {int(m.group(2)) for m in _SXX_RE.finditer(haystack)}
     if len(periods) > 1 or (_BUNDLE_RE.search(description or "")
-                            and len(distinct_types) > 1):
+                            and len(distinct_types) > 1) \
+            or len(sxx_eps) > 1 or _EXX_RANGE_RE.search(haystack):
         info.collection = True
     return info
 
@@ -186,6 +228,37 @@ def match_tmdb_special(episodes: Iterable[TmdbEpisode],
     """在 TMDB Season 0 列表中找唯一匹配；多义/无期号返回 None（进待确认）。"""
     hits = [ep for ep in episodes if _episode_matches(ep, info)]
     return hits[0] if len(hits) == 1 else None
+
+
+def select_pack_files(files: Iterable[tuple[int, str]],
+                      include: Iterable[str], exclude: Iterable[str],
+                      specials: Iterable[TmdbEpisode],
+                      season: Optional[int] = None
+                      ) -> tuple[list[int], list[dict]]:
+    """整包里只挑要下载的文件（v1.9.2，配合 qB「暂停加种→设文件优先级」）。
+
+    参考 MP 下载链的选集机制：不整包下载，只选视频文件里同时满足
+    ① 文件名命中 include/exclude 规则、② 能唯一匹配 TMDB Season 0 某集
+    的文件。返回 (选中的文件索引列表, 选中明细)；都没命中返回 ([], [])，
+    调用方应移除任务、不下载整包。
+    """
+    wanted: list[int] = []
+    items: list[dict] = []
+    for file_id, name in files:
+        if Path(name).suffix.lower() not in VIDEO_EXTS:
+            continue
+        if not match_include_exclude(name, include, exclude):
+            continue
+        info = parse_extra(Path(name).name, "")
+        if info.season is None:
+            info.season = season
+        ep = match_tmdb_special(specials, info) if specials else None
+        if ep is None:
+            continue
+        wanted.append(file_id)
+        items.append({"id": file_id, "name": name,
+                      "s0_episode": ep.episode_number, "ep_title": ep.name})
+    return wanted, items
 
 
 _ILLEGAL = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -428,6 +501,7 @@ STATUS_LABELS = {
     "download_failed": "下载失败",
     "torrent_missing": "种子已删除",
     "exists": "已存在跳过",
+    "no_target": "包内无目标文件",
 }
 
 EVENT_LABELS = {
@@ -519,7 +593,10 @@ def resource_stats(resource: dict, records: Iterable[dict],
                    s0_total: Optional[int] = None) -> dict:
     """单资源文件统计：发现/已下载/已入库/下载中/待确认/失败 + 进度分母。"""
     mine = [r for r in records if r.get("sub_id") == resource.get("key")]
-    organized = sum(1 for r in mine if r.get("status") == "organized")
+    # v1.9.2：整包记录（collection=True）只是容器，已入库按拆出的子记录计，
+    # 避免「1 个包 = 父记录 + N 个子记录」把已入库数算多。
+    organized = sum(1 for r in mine if r.get("status") == "organized"
+                    and not r.get("collection"))
     downloading = sum(1 for r in mine if r.get("status") == "downloading")
     pending = sum(1 for r in mine if str(r.get("status") or "").startswith("pending"))
     failed = sum(1 for r in mine if r.get("status") in

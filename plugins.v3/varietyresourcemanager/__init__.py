@@ -38,7 +38,8 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    normalize_resource, parse_extra, resource_key,
                    apply_manage_form, sync_managed_form,
                    resource_stats, s0_episode_rows, s0_target_total, safe_name,
-                   safe_season_dir, should_retry, status_label, why_none)
+                   safe_season_dir, season_label, select_pack_files,
+                   should_retry, status_label, why_none)
 from .qb import QbClient, magnet_hash, validate_torrent_bytes
 
 
@@ -73,7 +74,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.9.1"
+    plugin_version = "1.9.2"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -612,13 +613,26 @@ class VarietyResourceManager(_PluginBase):
                  "downloaded_new": 0, "pending_new": 0, "exists": 0,
                  "failed": 0, "keywords": list(res["include"])}
         base_keyword = res["keyword"] or res["title"]
-        season_cn = f"第{res['season']}季" if res.get("season") else ""
-        keyword = f"{base_keyword} {season_cn}".strip()
+        # v1.9.2：站点对「第4季」这种阿拉伯数字搜索常 0 条（实测彩虹岛），
+        # 先搜中文数字「第四季」，空了再退阿拉伯数字
+        variants = []
+        if res.get("season"):
+            variants = [season_label(res.get("season")),
+                        f"第{res['season']}季"]
+        keywords = []
+        for suffix in variants or [""]:
+            kw = f"{base_keyword} {suffix}".strip()
+            if kw and kw not in keywords:
+                keywords.append(kw)
         deadline = time.time() + self._search_budget_seconds
         # rule_groups=[] 关默认过滤，避免衍生资源被规则丢弃
-        contexts = SearchChain().search_by_title(
-            title=keyword, sites=res.get("sites") or None,
-            mtype=MediaType.TV, rule_groups=[]) or []
+        contexts = []
+        for keyword in keywords:
+            contexts = SearchChain().search_by_title(
+                title=keyword, sites=res.get("sites") or None,
+                mtype=MediaType.TV, rule_groups=[]) or []
+            if contexts:
+                break
         specials = self._specials_for(res) if res.get("tmdb_id") else []
         # 收集候选并按目标集分组
         groups: dict = {}
@@ -648,10 +662,13 @@ class VarietyResourceManager(_PluginBase):
             stats["related"] += 1
             if not match_include_exclude(text, res["include"], res["exclude"]):
                 continue
-            stats["matched"] += 1
             info = parse_extra(torrent.title or "", torrent.description or "")
             if info.season is None:
                 info.season = res.get("season")
+            # v1.9.2：规则定了默认季时只收该季候选，防别季整包混进来
+            if res.get("season") and info.season and info.season != res["season"]:
+                continue
+            stats["matched"] += 1
             existing = records.get(key)
             if existing is not None:
                 # H8：手动映射无 hash / 待确认无 hash → 本轮重新下载
@@ -728,9 +745,14 @@ class VarietyResourceManager(_PluginBase):
             "season": info.season, "period": info.period,
             "part": info.part, "collection": bool(info.collection),
             "extra_type": info.extra_type, "tmdb_id": tmdb_id,
-            "s0_episode": episode.episode_number if episode else
-                          existing.get("s0_episode"),
-            "ep_title": episode.name if episode else existing.get("ep_title"),
+            # v1.9.2：整包（collection）只下选中的单个文件，包级匹配到的集号
+            # 不代表真正下载的文件；集号留给逐文件拆分出的子记录
+            "s0_episode": (existing.get("s0_episode") if info.collection
+                           else (episode.episode_number if episode
+                                 else existing.get("s0_episode"))),
+            "ep_title": (existing.get("ep_title") if info.collection
+                         else (episode.name if episode
+                               else existing.get("ep_title"))),
             "status": "matched" if episode else "pending",
             "hash": existing.get("hash"),
             "files": existing.get("files") or [],
@@ -767,6 +789,17 @@ class VarietyResourceManager(_PluginBase):
         if not record.get("hash"):
             record["last_attempt"] = int(time.time())
             record["hash"] = self._download(res, ctx)
+            if record["hash"] == "":
+                # v1.9.2：整包里没有符合 include 规则的目标文件，任务已移除
+                record["hash"] = None
+                record["status"] = "no_target"
+                records[key] = record
+                self._emit("error", res,
+                           f"{res['title']} 整包内没有目标文件",
+                           f"源种子：{torrent.title}（{torrent.site_name}）\n"
+                           "按 include 关键字 + TMDB S0 逐文件匹配后无可下载文件，"
+                           "未下载整包。")
+                return "no_target"
             if not record["hash"]:
                 record["retry_count"] += 1
         if episode is None or info.collection:
@@ -1062,7 +1095,13 @@ class VarietyResourceManager(_PluginBase):
         return content
 
     def _download(self, res: dict, ctx) -> Optional[str]:
-        """直连 qB Web API 加种到插件目录/<剧名>，返回 infohash。"""
+        """直连 qB Web API 加种到插件目录/<剧名>，返回 infohash。
+
+        v1.9.2：整包（collection）不再整包下载——参考 MP 下载链的选集做法：
+        暂停加种 → 读文件清单 → 只把「命中 include 规则且能匹配 TMDB S0」
+        的文件设优先级 1，其余设 0 → 恢复任务。包内无目标文件则移除任务并
+        返回空串（调用方记为 no_target，不下载整包）。
+        """
         torrent = ctx.torrent_info
         client = self._qb_client(res)
         if client is None:
@@ -1072,16 +1111,18 @@ class VarietyResourceManager(_PluginBase):
         tags = self._tag_name if self._use_tag else ""
         category = self._category_name if self._use_category else ""
         enclosure = torrent.enclosure or ""
+        info = parse_extra(torrent.title or "", torrent.description or "")
+        is_collection = bool(info.collection)
         try:
             if enclosure.startswith("magnet:"):
                 info_hash = client.add_torrent(
                     url=enclosure, save_path=save_path,
-                    category=category, tags=tags)
+                    category=category, tags=tags, paused=is_collection)
             else:
                 content = self._fetch_torrent_bytes(torrent)
                 info_hash = client.add_torrent(
                     content=content, save_path=save_path,
-                    category=category, tags=tags)
+                    category=category, tags=tags, paused=is_collection)
         except Exception as err:  # noqa: BLE001
             logger.warning(f"综艺资源管理器：qB 加种失败 {err}")
             return None
@@ -1096,7 +1137,62 @@ class VarietyResourceManager(_PluginBase):
                         save_path.rstrip("/"):
                     info_hash = item.get("hash") or ""
                     break
-        return info_hash or None
+        if not info_hash:
+            return None
+        if is_collection:
+            wanted = self._select_pack_files(client, info_hash, res)
+            if wanted is None:
+                logger.warning("综艺资源管理器：整包选文件失败，已移除任务稍后重试")
+                client.delete_torrent(info_hash)
+                return None
+            if not wanted:
+                logger.info("综艺资源管理器：整包内没有符合规则的目标文件，已移除任务")
+                client.delete_torrent(info_hash)
+                return ""
+            if not (client.resume_torrent(info_hash)
+                    or client.resume_torrent(info_hash)):
+                logger.warning("综艺资源管理器：选完文件后恢复任务失败")
+                return None
+        return info_hash
+
+    def _select_pack_files(self, client, info_hash: str,
+                           res: dict) -> Optional[list[int]]:
+        """整包选文件：只给目标文件设优先级 1、其余 0（v1.9.2）。
+
+        返回选中文件 id 列表；[]=包内没有目标文件；None=选文件失败。
+        """
+        files = client.wait_torrent_files(info_hash, retries=3, interval=0.5)
+        if not files:
+            # 磁力暂停时不取元数据：先启动拿到文件清单再暂停（同 MP）
+            if not client.resume_torrent(info_hash):
+                return None
+            files = client.wait_torrent_files(info_hash, retries=30, interval=1.0)
+            client.pause_torrent(info_hash)
+        if not files:
+            return None
+        pairs = []
+        for idx, f in enumerate(files):
+            fid = f.get("index")
+            if fid is None:
+                fid = f.get("id", idx)
+            pairs.append((int(fid), f.get("name") or ""))
+        specials = self._specials_for(res) if res.get("tmdb_id") else []
+        wanted, items = select_pack_files(
+            pairs, res.get("include") or [], res.get("exclude") or [],
+            specials, res.get("season"))
+        if not wanted:
+            return []
+        wanted_set = set(wanted)
+        unwanted = [fid for fid, _ in pairs if fid not in wanted_set]
+        if unwanted and not client.set_file_priority(info_hash, unwanted, 0):
+            return None
+        if not client.set_file_priority(info_hash, wanted, 1):
+            return None
+        logger.info(
+            f"综艺资源管理器：整包只选 {len(wanted)}/{len(pairs)} 个文件下载："
+            + "、".join(f"{it['ep_title']}（{Path(it['name']).name}）"
+                       for it in items))
+        return wanted
 
     def _organize_downloaded(self, records: dict, pending: list) -> int:
         """按 hash 轮询 qB 完成状态并硬链接入库。
@@ -1158,6 +1254,9 @@ class VarietyResourceManager(_PluginBase):
                          Path(record.get("download_dir") or self._download_dir)
                          / safe_name(record["show"]))
         files = client.torrent_files(record["hash"])
+        if any("priority" in f for f in files):
+            # v1.9.2：整包只下了选中的文件（priority=0 的没下载，不能算未拆开）
+            files = [f for f in files if int(f.get("priority") or 0) > 0]
         names = [f["name"] for f in files] or [info.get("name") or ""]
         video_names = [n for n in names
                        if Path(n).suffix.lower() in VIDEO_EXTS]
@@ -1244,7 +1343,8 @@ class VarietyResourceManager(_PluginBase):
         if organized_any:
             record["status"] = "organized"
             record["organized_at"] = int(time.time())
-            if not record.get("s0_episode") and record.get("files"):
+            if not record.get("collection") and not record.get("s0_episode") \
+                    and record.get("files"):
                 record["s0_episode"] = record["files"][0].get("s0_episode")
                 record["ep_title"] = record["files"][0].get("ep_title")
             pending[:] = [p for p in pending if p["key"] != record["key"]]
@@ -1804,6 +1904,7 @@ class VarietyResourceManager(_PluginBase):
         status_color = {"organized": "success", "downloading": "info",
                         "download_failed": "error",
                         "torrent_missing": "error",
+                        "no_target": "error",
                         "pending": "warning",
                         "pending_downloaded": "warning",
                         "matched_manual": "warning"}
