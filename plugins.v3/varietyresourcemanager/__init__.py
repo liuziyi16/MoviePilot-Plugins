@@ -11,6 +11,7 @@ v1.5.4 起：入库后自动调 MP 内核写精确 TMDB nfo；v1.5.5 起可在�
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import urllib.parse
@@ -27,6 +28,15 @@ from apscheduler.triggers.cron import CronTrigger
 
 from app.plugins import _PluginBase
 from app.schemas.types import EventType, MediaType
+try:  # v1.10.0：MP 通知类型（不同版本叫 MessageType / NotificationType）
+    from app.schemas.types import MessageType
+except ImportError:  # pragma: no cover - 老版本/裁剪环境
+    try:
+        from app.schemas.types import NotificationType as MessageType
+    except ImportError:  # 纯测试环境：用等值字符串兜底，不影响通知发送
+        class MessageType:  # type: ignore[no-redef]
+            Download = "资源下载"
+            Organize = "整理入库"
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 
@@ -38,6 +48,8 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    match_include_exclude, match_tmdb_special, migrate_legacy,
                    normalize_resource, parse_extra, parse_torrent_recipe,
                    recipe_result, resource_key,
+                   apply_keyword_form, format_size_text, kw_form_field,
+                   resource_term_from_title,
                    apply_manage_form, sync_managed_form,
                    resource_stats, s0_episode_rows, s0_target_total, safe_name,
                    safe_season_dir, season_label, select_pack_files,
@@ -63,7 +75,8 @@ def _cleaned_config(config: dict, resources: list) -> dict:
     用户仅修改基础设置保存后被旧快照复活。
     """
     cleaned = {k: v for k, v in config.items()
-               if not k.startswith("res_")}
+               if not k.startswith("res_") and not k.startswith("kw_inc_")
+               and not k.startswith("kw_exc_")}
     for key in ("_dl_check_pending", "_add_sub_pending",
                 "_add_tmdb_pending", "managed_subs", "rules_text",
                 "add_keyword", "add_title", "add_tmdb_id", "add_year",
@@ -76,7 +89,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.9.6"
+    plugin_version = "1.10.0"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -172,6 +185,7 @@ class VarietyResourceManager(_PluginBase):
             except (TypeError, ValueError):
                 continue
         self._load_resources(config)
+        self._apply_keyword_form(config)
         self._onlyonce = bool(config.get("onlyonce"))
         if self._onlyonce:
             self._onlyonce = False
@@ -268,6 +282,27 @@ class VarietyResourceManager(_PluginBase):
         cleaned = _cleaned_config(config, resources)
         if cleaned != config or stored is None:
             self.update_config(cleaned)
+
+    def _apply_keyword_form(self, config: dict) -> None:
+        """v1.10.0：把配置页面「每剧关键字」文本框同步到资源。
+
+        PageRender 数据页不能放输入框（无 model 绑定），所以手动关键字
+        输入走配置表单：get_form 为每个资源生成 include/exclude 两个
+        文本框并把展示值写进 kw_form_snapshot；保存后本方法只应用
+        「与上次展示值不同」的字段，避免旧快照覆盖数据页上的改动。
+        """
+        try:
+            snapshot = self.get_data("kw_form_snapshot") or {}
+            resources, new_snapshot, changed = apply_keyword_form(
+                self._resources, config or {}, snapshot)
+            if changed:
+                self._resources = resources
+                self.save_data("managed_resources", resources)
+                logger.info("综艺资源管理器：已应用配置页手动输入的关键字")
+            if new_snapshot != snapshot:
+                self.save_data("kw_form_snapshot", new_snapshot)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：应用手动关键字失败 {err}")
 
     def _maybe_add_resource(self, config: dict, resources: list,
                             subs: Optional[dict] = None) -> bool:
@@ -805,6 +840,7 @@ class VarietyResourceManager(_PluginBase):
                        "TMDB Season 0 暂不可用，仅记录不下载；"
                        "S0 恢复后下轮自动匹配下载（或配置放行先下载）。")
             return "pending"
+        had_hash = bool(record.get("hash"))
         if not record.get("hash"):
             record["last_attempt"] = int(time.time())
             record["hash"] = self._download(res, ctx)
@@ -821,6 +857,9 @@ class VarietyResourceManager(_PluginBase):
                 return "no_target"
             if not record["hash"]:
                 record["retry_count"] += 1
+        # v1.10.0：仅本次真正新加种成功时发一次下载通知（防每轮重复）
+        if record.get("hash") and not had_hash:
+            self._notify_download(res, record, episode, info)
         if episode is None or info.collection:
             # 未匹配/合集：先下载到自有目录，整理时逐文件拆分或手动映射
             record["status"] = ("pending_downloaded" if record["hash"]
@@ -858,6 +897,178 @@ class VarietyResourceManager(_PluginBase):
     def _downloader_name(self, res: Optional[dict] = None) -> str:
         return self._downloader or ((res or {}).get("downloader") or "") \
             or "__manual__"
+
+    # ---------- 通知（v1.10.0：对齐 MP 通知模板） ----------
+    def _mp_render_notify(self, ctype: str, context: dict,
+                          default_title: str,
+                          default_text: str) -> tuple[str, str]:
+        """按 MP 已配置的通知模板渲染 (标题, 正文)，失败回退内置文案。
+
+        ctype 用 MP 通知模板键：downloadAdded / organizeSuccess。
+        模板是 MP 系统配置里的 NotificationTemplates（字符串形式的 dict，
+        正文/标题为 Jinja 模板）；本环境缺模块或渲染报错都不影响主流程。
+        """
+        try:
+            from app.application.configuration import \
+                get_configured_system_config
+            from app.schemas.types import SystemConfigKey
+            from app.application.messaging.message import TemplateHelper
+            templates = get_configured_system_config().get(
+                SystemConfigKey.NotificationTemplates) or {}
+            tpl = templates.get(ctype)
+            if tpl:
+                rendered = TemplateHelper().render(tpl, **context)
+                if isinstance(rendered, dict) and rendered.get("title") \
+                        and rendered.get("text"):
+                    return str(rendered["title"]), str(rendered["text"])
+        except Exception as err:  # noqa: BLE001
+            logger.warning(
+                f"综艺资源管理器：MP 通知模板不可用，改用内置文案 {err}")
+        return default_title, default_text
+
+    def _notify_title_year(self, res: Optional[dict],
+                           record: dict) -> str:
+        """通知里的剧名 (年)，如「现在就出发 (2023)」。"""
+        record = record or {}
+        show = str(record.get("show") or (res or {}).get("title") or "").strip()
+        year = str(record.get("year") or (res or {}).get("year") or "").strip()
+        if show and year:
+            return f"{show} ({year})"
+        return show
+
+    def _notify_download(self, res: Optional[dict], record: dict,
+                         episode=None, info=None) -> None:
+        """A1 下载通知（mtype=Download，ctype=downloadAdded）。
+
+        仅在本次真正新加种成功时调用一次；复用 MP 通知模板变量
+        title_year / season_episode / type / site_name / resource_term /
+        size / torrent_title / seeders / file_count / total_size。
+        """
+        try:
+            record = record or {}
+            if episode is not None:
+                season_episode = (
+                    f"S00E{int(episode.episode_number):02d} "
+                    f"{getattr(episode, 'name', '') or ''}").strip()
+            elif getattr(info, "period", None):
+                season_episode = (
+                    f"第{getattr(info, 'period')}期"
+                    f"{getattr(info, 'extra_type', '') or ''}").strip()
+            else:
+                season_episode = ""
+            size = record.get("size")
+            if record.get("collection") and record.get("hash"):
+                # 整包只下选中文件：尽量按 qB 文件清单求和，失败回退种子大小
+                try:
+                    client = self._qb_client(
+                        res, record.get("downloader") or "")
+                    files = (client.torrent_files(record["hash"])
+                             if client else [])
+                    total = sum(int(f.get("size") or 0)
+                                for f in (files or [])
+                                if int(f.get("priority") or 0) > 0)
+                    if total > 0:
+                        size = total
+                except Exception as err:  # noqa: BLE001
+                    logger.warning(
+                        f"综艺资源管理器：统计合集大小失败 {err}")
+            size_text = format_size_text(size)
+            term = resource_term_from_title(record.get("title") or "")
+            title_year = self._notify_title_year(res, record)
+            default_title = f"{title_year} {season_episode} 开始下载".strip()
+            lines = []
+            if record.get("site_name"):
+                lines.append(f"站点：{record['site_name']}")
+            if term:
+                lines.append(f"质量：{term}")
+            if size_text:
+                lines.append(f"大小：{size_text}")
+            if record.get("title"):
+                lines.append(f"种子：{record['title']}")
+            if record.get("seeders") not in (None, ""):
+                lines.append(f"做种数：{record['seeders']}")
+            default_text = "\n".join(lines)
+            context = {
+                "title_year": title_year,
+                "season_episode": season_episode,
+                "type": "电视剧",
+                "site_name": record.get("site_name") or "",
+                "resource_term": term,
+                "size": size_text,
+                "torrent_title": record.get("title") or "",
+                "seeders": record.get("seeders") or "",
+                "file_count": "",
+                "total_size": "",
+            }
+            title, text = self._mp_render_notify(
+                "downloadAdded", context, default_title, default_text)
+            self.post_message(mtype=MessageType.Download,
+                              title=title, text=text)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：下载通知发送失败 {err}")
+
+    def _notify_organized(self, res: Optional[dict], record: dict,
+                          new_entries: list) -> None:
+        """A2 入库通知（mtype=Organize，ctype=organizeSuccess）。
+
+        只在本次新硬链成功时发一次；res 可能为 None（资源已被移除但记录
+        还在整理），所有字段都从 record/entry 兜底。
+        """
+        try:
+            record = record or {}
+            entries = [e for e in (new_entries or []) if e]
+            if not entries:
+                return
+            labels = []
+            for entry in entries:
+                name = str(entry.get("ep_title") or "").strip()
+                if not name:
+                    try:
+                        name = f"S00E{int(entry.get('s0_episode')):02d}"
+                    except (TypeError, ValueError):
+                        name = ""
+                if name:
+                    labels.append(name)
+            if len(labels) > 3:
+                season_episode = "、".join(labels[:3]) + f" 等{len(labels)}个"
+            else:
+                season_episode = "、".join(labels)
+            total_bytes = 0
+            for entry in entries:
+                try:
+                    total_bytes += os.stat(str(entry.get("dst") or "")).st_size
+                except (OSError, ValueError):
+                    continue
+            size_text = format_size_text(total_bytes)
+            term = resource_term_from_title(record.get("title") or "")
+            title_year = self._notify_title_year(res, record)
+            file_count = len(entries)
+            default_title = f"{title_year} {season_episode} 已入库".strip()
+            parts = ["类型：电视剧"]
+            if term:
+                parts.append(f"质量：{term}")
+            parts.append(f"共{file_count}个文件")
+            if size_text:
+                parts.append(f"大小：{size_text}")
+            default_text = "，".join(parts)
+            context = {
+                "title_year": title_year,
+                "season_episode": season_episode,
+                "type": "电视剧",
+                "site_name": record.get("site_name") or "",
+                "resource_term": term,
+                "size": size_text,
+                "torrent_title": record.get("title") or "",
+                "seeders": record.get("seeders") or "",
+                "file_count": file_count,
+                "total_size": size_text,
+            }
+            title, text = self._mp_render_notify(
+                "organizeSuccess", context, default_title, default_text)
+            self.post_message(mtype=MessageType.Organize,
+                              title=title, text=text)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：入库通知发送失败 {err}")
 
     # ---------- qB 直连（绕开 MP 下载链/历史） ----------
     def _scrape_and_refresh(self, record: dict) -> None:
@@ -1355,6 +1566,7 @@ class VarietyResourceManager(_PluginBase):
         linked_srcs = {f.get("src") for f in record.get("files") or []}
         organized_any = False
         unresolved = []
+        new_entries = []  # v1.10.0：本次新硬链成功的条目（用于入库通知）
         for name in video_names:
             src = save_path / name
             if not is_within(src, save_path):  # M8 路径穿越
@@ -1405,6 +1617,7 @@ class VarietyResourceManager(_PluginBase):
                 entry["dst2"] = str(dst2)
                 entry["mode2"] = hardlink(src, dst2)
             record.setdefault("files", []).append(entry)
+            new_entries.append(entry)
             organized_any = True
             logger.info(f"综艺资源管理器：已入库 {dst}（{mode}）")
             # 合集拆分出的子集单独建记录，文件统计可见
@@ -1447,12 +1660,8 @@ class VarietyResourceManager(_PluginBase):
             self._emit("linked", res,
                        f"{record['show']} 已入库",
                        f"{record.get('ep_title') or ''}\n{paths}")
-            try:
-                self.post_message(
-                    title="综艺衍生内容已入库",
-                    text=f"{record['show']} {record.get('ep_title') or ''}")
-            except Exception as err:  # noqa: BLE001
-                logger.warning(f"综艺资源管理器：通知发送失败 {err}")
+            # v1.10.0：入库通知复用 MP 通知模板（organizeSuccess），无模板用内置文案
+            self._notify_organized(res, record, new_entries)
             # v1.5.4：入库成功后精确刮削 + 刷 Emby（失败只记日志，不影响入库）
             try:
                 self._scrape_and_refresh(record)
@@ -1859,6 +2068,40 @@ class VarietyResourceManager(_PluginBase):
             ]},
         ]
 
+        # v1.10.0：每剧关键字手动输入（配置表单通道）。
+        # PageRender 数据页没有 model 双向绑定，无法在规则卡片里放文本框，
+        # 因此在配置表单为每个资源生成 include/exclude 两个 VTextField；
+        # 保存后 init_plugin → _apply_keyword_form 同步进 managed_resources，
+        # 并把这两个字段写进 kw_form_snapshot（只应用「与上次展示值不同」
+        # 的字段，避免数据页上的改动被旧快照覆盖）。
+        kw_fields: dict[str, Any] = {}
+        kw_rows = []
+        for res in list(getattr(self, "_resources", None) or []):
+            inc_name = kw_form_field(res.get("key") or "", "include")
+            exc_name = kw_form_field(res.get("key") or "", "exclude")
+            kw_fields[inc_name] = ",".join(res.get("include") or [])
+            kw_fields[exc_name] = ",".join(res.get("exclude") or [])
+            show = res.get("title") or res.get("key") or ""
+            kw_rows.append({
+                "component": "VRow", "props": {"class": "mt-1"},
+                "content": [
+                    field("VTextField", inc_name, f"{show} · 包含关键字",
+                          md=6, hint="留空=包含全收",
+                          **{"persistent-hint": True}),
+                    field("VTextField", exc_name, f"{show} · 排除关键字",
+                          md=6, hint="留空=不排除",
+                          **{"persistent-hint": True}),
+                ]})
+        if kw_rows:
+            basic.append({"component": "VAlert", "props": {
+                "type": "info", "variant": "tonal", "class": "mt-3",
+                "title": "每剧关键字（手动输入）",
+                "text": "逗号或空格分隔；留空=包含全收/排除不排除。"
+                        "保存后同步到数据页规则；数据页的预设按钮"
+                        "可快捷切换，自定义词请在本页填写后保存。"}})
+            basic.extend(kw_rows)
+        self.save_data("kw_form_snapshot", kw_fields)
+
         form = [{"component": "VForm", "content": basic}]
         defaults: dict[str, Any] = {
             "enabled": False, "onlyonce": False,
@@ -1874,6 +2117,8 @@ class VarietyResourceManager(_PluginBase):
             "emby_url": "", "emby_api_key": "",
             "_dl_check_pending": False,
         }
+        # v1.10.0：每剧关键字文本框的初始值（GET form 合并 model 用）
+        defaults.update(kw_fields)
         return form, defaults
 
     def get_page(self) -> list[dict]:
@@ -2278,8 +2523,14 @@ class VarietyResourceManager(_PluginBase):
 
         def kw_toggle_row(res, field_name, label, color):
             cur = list(res[field_name])
+            # v1.10.0：预设 + 当前已有词（含配置页手动输入的自定义词）的并集，
+            # 保证自定义词在数据页也能看到并一键点掉。
+            words = list(KEYWORD_PRESETS)
+            for w in cur:
+                if w not in words:
+                    words.append(w)
             btns = []
-            for w in KEYWORD_PRESETS:
+            for w in words:
                 on = w in cur
                 new = [x for x in cur if x != w] if on else cur + [w]
                 btns.append(api_btn(
@@ -2288,7 +2539,9 @@ class VarietyResourceManager(_PluginBase):
                      field_name: ",".join(new)},
                     color=color if on else None,
                     variant="flat" if on else "outlined"))
-            return [div([span(f"{label}（点击切换，✓=已选；全不选=全收/不排除）")],
+            return [div([span(f"{label}（点击切换，✓=已选；全不选=全收/不排除。"
+                              "自定义词请在「插件设置」页的「每剧关键字"
+                              "（手动输入）」里填写、保存）")],
                         "text-caption text-medium-emphasis mt-2"),
                     div(btns)]
 

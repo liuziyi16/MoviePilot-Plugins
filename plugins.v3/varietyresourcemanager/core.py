@@ -366,6 +366,85 @@ DEFAULT_EXCLUDE = ["纯享", "Pure"]
 KEYWORD_PRESETS = ["加更", "还有加更", "花絮", "花絮特辑", "预告",
                    "先导片", "纯享", "抢鲜", "特辑", "Plus", "Pure"]
 
+# v1.10.0：通知里的画质标记（MP 通知模板的 resource_term）
+_QUALITY_RE = re.compile(r"(?i)\b(2160p|1080p|720p|576p|480p|8k|4k)\b")
+
+
+def resource_term_from_title(title: str) -> str:
+    """从种子标题里取画质标记（2160p/1080p/720p…），取不到返回空串。"""
+    match = _QUALITY_RE.search(str(title or ""))
+    return match.group(1).lower() if match else ""
+
+
+def format_size_text(size) -> str:
+    """字节数 → 人类可读容量（2.42 GB）；已是带单位文本时原样返回。"""
+    if size is None or size == "":
+        return ""
+    if isinstance(size, str):
+        text = size.strip()
+        if not text:
+            return ""
+        try:
+            size = float(text.replace(",", ""))
+        except ValueError:
+            return text
+    try:
+        numeric = float(size)
+    except (TypeError, ValueError):
+        return ""
+    if numeric <= 0:
+        return ""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if numeric < 1024 or unit == "TB":
+            if unit == "B":
+                return f"{int(numeric)} B"
+            return f"{numeric:.2f} {unit}"
+        numeric /= 1024
+    return ""
+
+
+def kw_form_field(key: str, field: str) -> str:
+    """每剧关键字在配置表单里的字段名（配置页手动输入通道）。
+
+    PageRender 数据页没有 model 双向绑定，无法在规则卡片里放文本框；
+    因此在配置表单里为每个资源生成两个文本框，保存时经
+    apply_keyword_form() 同步回 managed_resources。
+    """
+    prefix = "kw_inc_" if field == "include" else "kw_exc_"
+    safe = re.sub(r"[^0-9A-Za-z_]+", "_", str(key or "")).strip("_") or "x"
+    return prefix + safe
+
+
+def apply_keyword_form(resources: list[dict], config: dict,
+                       snapshot: Optional[dict]) -> tuple[list[dict], dict, bool]:
+    """把配置表单里手动输入的关键字同步回资源。
+
+    只处理「本次表单值相对上次展示值有变化」的字段：snapshot 记录上次
+    表单展示的内容，避免用户在数据页改过关键字后，旧配置快照在插件
+    重载时把改动覆盖回去。
+
+    返回 (resources, new_snapshot, changed)。
+    """
+    snap = dict(snapshot or {})
+    new_snap = dict(snap)
+    changed = False
+    for res in resources:
+        for field in ("include", "exclude"):
+            name = kw_form_field(res.get("key") or "", field)
+            if name not in config:
+                continue
+            current_text = str(config.get(name) or "")
+            shown_before = snap.get(name)
+            new_snap[name] = current_text
+            if shown_before is None or str(shown_before) == current_text:
+                continue
+            words = _str_list(current_text)
+            if words != list(res.get(field) or []):
+                res[field] = words
+                changed = True
+    return resources, new_snap, changed
+
+
 
 def resource_key(sub_id=None, tmdb_id=None, title: str = "") -> str:
     if sub_id:

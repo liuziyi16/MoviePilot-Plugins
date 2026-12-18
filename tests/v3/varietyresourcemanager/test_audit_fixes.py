@@ -258,6 +258,9 @@ def _load_plugin():
     schemas.EventType = types.SimpleNamespace(PluginAction="PluginAction")
     schemas.MediaType = types.SimpleNamespace(
         TV=types.SimpleNamespace(value="电视剧"))
+    # v1.10.0：MP 通知类型（下载/入库通知）
+    schemas.MessageType = types.SimpleNamespace(
+        Download="资源下载", Organize="整理入库")
     sdk_events = types.ModuleType("app.sdk.events")
     sdk_events.Event = object
     sdk_events.eventmanager = types.SimpleNamespace(

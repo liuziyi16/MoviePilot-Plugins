@@ -34,6 +34,7 @@ def _load_plugin():
 
     sys.modules["app.schemas.types"].EventType = _AnyNS()
     sys.modules["app.schemas.types"].MediaType = _AnyNS()
+    sys.modules["app.schemas.types"].MessageType = _AnyNS()
     sys.modules["app.sdk.events"].Event = object
     sys.modules["app.sdk.events"].eventmanager = types.SimpleNamespace(
         register=lambda *a, **k: (lambda f: f))
@@ -283,13 +284,18 @@ def test_version_consistent_everywhere():
     # plugin_version / package.v3.json 一致，history 降序且首项即当前版本
     mod = _load_plugin()
     version = mod.VarietyResourceManager.plugin_version
-    assert version == "1.9.6"
+    assert version == "1.10.0"
     entry = json.loads((ROOT / "package.v3.json").read_text())[
         "VarietyResourceManager"]
     assert entry["version"] == version
     keys = list(entry["history"])
     assert keys[0] == f"v{version}"
-    assert keys == sorted(keys, reverse=True)
+
+    def _ver(text):
+        return tuple(int(part) for part in text.lstrip("v").split("."))
+
+    # 按语义化版本降序（字符串排序会把 v1.9.6 排在 v1.10.0 前面）
+    assert keys == sorted(keys, key=_ver, reverse=True)
 
 
 def test_get_form_v180_no_manual_qb():
