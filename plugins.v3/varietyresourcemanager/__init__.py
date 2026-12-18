@@ -76,7 +76,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.9.5"
+    plugin_version = "1.9.6"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -774,6 +774,23 @@ class VarietyResourceManager(_PluginBase):
             self._emit("exists", res,
                        f"{res['title']} S00E{episode.episode_number:02d} 已入库跳过",
                        f"源种子：{torrent.title}（{torrent.site_name}）")
+            return "exists"
+        # v1.9.6：同季同期整包跨站去重（如馒头/彩虹岛同含第9期花絮特辑）：
+        # 已有同季同期整包在下载/待整理/已入库时，别站的整包不再重复下载
+        if info.collection and info.period is not None and any(
+                r.get("key") != key and r.get("sub_id") == res["key"]
+                and r.get("collection") and r.get("hash")
+                and str(r.get("season") or "") == str(info.season or "")
+                and str(r.get("period")) == str(info.period)
+                and r.get("status") in ("downloading", "pending_downloaded",
+                                        "organized")
+                for r in records.values()):
+            record["status"] = "exists"
+            records[key] = record
+            self._emit("exists", res,
+                       f"{res['title']} 第{info.period}期整包已存在跳过",
+                       f"源种子：{torrent.title}（{torrent.site_name}）\n"
+                       "同季同期整包已有下载/入库记录，不重复下载。")
             return "exists"
         # M9：S0 不可用且未匹配时只记录不下载（可配置放行），避免盲目全量下载
         if episode is None and tmdb_id and not s0_available \

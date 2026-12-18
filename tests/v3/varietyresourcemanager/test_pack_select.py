@@ -224,3 +224,39 @@ def test_process_resource_skips_other_season_pack(tmp_path):
         AssertionError("别季候选不应下载"))
     stats = plugin._process_resource(plugin._resources[0], {}, [])
     assert stats["matched"] == 0 and stats["downloaded_new"] == 0
+
+
+PACK_TITLE = "Natural High 2026 S04E09 2160p 60fps WEB-DL HEVC 10bit FLAC 3Audios-QHstudIo"
+PACK_DESC = "第09期【含还有加更+加更+花絮特辑】"
+
+
+def _pack_res():
+    return {"key": "sub35", "title": "现在就出发", "year": "2023",
+            "season": 4, "tmdb_id": None, "include": ["花絮"], "exclude": []}
+
+
+def test_collection_pack_dedup_across_sites(tmp_path):
+    _module, plugin = _make_plugin(tmp_path)
+    info = parse_extra(PACK_TITLE, PACK_DESC)
+    assert info.collection is True and info.period == 9
+    records = {"other": {"key": "other", "sub_id": "sub35", "collection": True,
+                         "hash": "f" * 40, "status": "pending_downloaded",
+                         "season": 4, "period": 9, "site_name": "站B"}}
+    ctx = _ctx(PACK_TITLE, PACK_DESC, "magnet:?xt=urn:btih:" + "a" * 40)
+    outcome = plugin._handle_candidate(_pack_res(), ctx, info, "mine", records, [])
+    assert outcome == "exists"
+    assert records["mine"]["status"] == "exists"
+    assert records["mine"].get("hash") is None
+
+
+def test_collection_pack_not_deduped_when_period_differs(tmp_path):
+    _module, plugin = _make_plugin(tmp_path)
+    plugin._download = lambda res, ctx: "b" * 40
+    info = parse_extra(PACK_TITLE, PACK_DESC)
+    records = {"other": {"key": "other", "sub_id": "sub35", "collection": True,
+                         "hash": "f" * 40, "status": "pending_downloaded",
+                         "season": 4, "period": 8, "site_name": "站B"}}
+    ctx = _ctx(PACK_TITLE, PACK_DESC, "magnet:?xt=urn:btih:" + "a" * 40)
+    outcome = plugin._handle_candidate(_pack_res(), ctx, info, "mine", records, [])
+    assert outcome in ("pending_downloaded", "downloaded")
+    assert records["mine"]["hash"] == "b" * 40
