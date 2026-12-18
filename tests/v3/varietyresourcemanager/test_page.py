@@ -280,11 +280,20 @@ def test_get_form_is_basics_only_v180():
                 and n.get("props", {}).get("md") == 1]
 
 
+def test_interval_minutes_parser():
+    mod = _load_plugin()
+    assert mod.parse_interval_minutes("interval:99") == 99
+    assert mod.parse_interval_minutes("every 99m") == 99
+    assert mod.parse_interval_minutes(" 99 ") is None
+    assert mod.parse_interval_minutes("0 */6 * * *") is None
+    assert mod.parse_interval_minutes("interval:0") is None
+
+
 def test_version_consistent_everywhere():
     # plugin_version / package.v3.json 一致，history 降序且首项即当前版本
     mod = _load_plugin()
     version = mod.VarietyResourceManager.plugin_version
-    assert version == "1.12.1"
+    assert version == "1.12.2"
     entry = json.loads((ROOT / "package.v3.json").read_text())[
         "VarietyResourceManager"]
     assert entry["version"] == version

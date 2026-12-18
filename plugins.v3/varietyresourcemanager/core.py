@@ -1058,3 +1058,22 @@ def check_path(path: str) -> dict:
                            "运行时将自动创建"}
     return {"ok": False, "exists": False, "writable": False,
             "message": f"{text} 不可达：父目录 {parent} 不存在或不可写"}
+
+
+def parse_interval_minutes(expr: str):
+    """解析固定分钟间隔写法（interval:99 / every 99m），不是该写法返回 None。
+
+    5 段 Cron 无法表达 99 分钟这类非整点周期；插件定时字段保留 Cron，
+    额外允许 interval:<分钟> 走 APScheduler IntervalTrigger。
+    """
+    import re as _re
+    text = str(expr or "").strip()
+    m = _re.match(r"^(?:interval|every)\s*[: ]?\s*(\d+)\s*(?:m|min|mins|minutes)?$",
+                  text, _re.I)
+    if not m:
+        return None
+    try:
+        value = int(m.group(1))
+    except ValueError:
+        return None
+    return value if value > 0 else None

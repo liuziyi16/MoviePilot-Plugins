@@ -51,6 +51,7 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    recipe_result, resource_key,
                    apply_keyword_form, apply_keyword_picks, format_size_text,
                    kw_form_field, kw_pick_field, s0_keyword_candidates,
+                   parse_interval_minutes,
                    resource_term_from_title,
                    apply_manage_form, sync_managed_form,
                    resource_stats, s0_episode_rows, s0_target_total, safe_name,
@@ -97,7 +98,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.12.1"
+    plugin_version = "1.12.2"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -470,8 +471,14 @@ class VarietyResourceManager(_PluginBase):
     def get_service(self) -> list[dict[str, Any]]:
         if not self.get_state():
             return []
+        minutes = parse_interval_minutes(self._cron)
+        if minutes:
+            from apscheduler.triggers.interval import IntervalTrigger
+            trigger = IntervalTrigger(minutes=minutes)
+        else:
+            trigger = CronTrigger.from_crontab(self._cron)
         return [{"id": "VarietyResourceManager.Run", "name": "综艺资源管理器定时运行",
-                 "trigger": CronTrigger.from_crontab(self._cron),
+                 "trigger": trigger,
                  "func": self.run_once, "kwargs": {}}]
 
     # ---------- 宿主数据 ----------
@@ -2422,8 +2429,8 @@ class VarietyResourceManager(_PluginBase):
                       cols=6, md=6),
             ]},
             {"component": "VRow", "content": [
-                field("VTextField", "cron", "定时 Cron", md=6,
-                      hint="如 0 */6 * * * 表示每 6 小时运行一轮",
+                field("VTextField", "cron", "定时 Cron / 分钟间隔", md=6,
+                      hint="如 0 */6 * * * 表示每 6 小时；或 interval:99 表示每 99 分钟",
                       **{"persistent-hint": True}),
                 field("VTextField", "search_budget_seconds",
                       "搜索预算（秒）", md=6, type="number",

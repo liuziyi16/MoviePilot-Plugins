@@ -2,7 +2,12 @@
 
 MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还有加更/花絮/预告/先导片等）。
 
-## v1.12.1 更新（当前）
+## v1.12.2 更新（当前）
+- **分钟级轮询间隔**：`cron` 字段新增 `interval:99`（也支持 `every 99m`）
+  写法，用 APScheduler `IntervalTrigger` 实现任意 N 分钟固定间隔
+  （5 段 Cron 无法表达 99 分钟这类非整点周期）；普通 Cron 表达式保持原逻辑。
+
+## v1.12.1 更新
 - **跨季硬链后精确刮削**：`POST /link_s0/apply` 新建的 Season N 硬链文件
   接着调用 MP 内核刮削写 TMDB nfo/jpg 并刷新 Emby；已存在但缺 TMDB nfo
   且 inode 同源（确为本插件硬链）的跳过项也会补刮，避免只剩 Emby 生成的
