@@ -20,12 +20,13 @@ from typing import Iterable, Optional
 
 # 衍生内容类型：长词优先（还有加更 必须先于 加更 匹配）
 EXTRA_TYPES: list[tuple[str, list[str]]] = [
+    ("特别加更", ["特别加更"]),
     ("还有加更", ["还有加更"]),
     ("加更", ["加更", "Plus", "PLUS"]),
     ("花絮特辑", ["花絮特辑"]),
     ("花絮", ["花絮"]),
     ("预告", ["预告", "Preview"]),
-    ("先导片", ["先导片", "Prologue"]),
+    ("先导片", ["先导片", "先导", "Prologue"]),
     ("纯享", ["纯享", "Pure"]),
     ("抢鲜", ["抢鲜"]),
     ("特辑", ["特辑", "Special"]),
@@ -86,7 +87,7 @@ class ExtraInfo:
 
 
 _SEASON_RE = re.compile(r"第\s*([0-9一二三四五六七八九十]+)\s*季")
-_PERIOD_RE = re.compile(r"第\s*0*([0-9]+)\s*期\s*(上|下)?")
+_PERIOD_RE = re.compile(r"第\s*0*([0-9]+|[一二三四五六七八九十]+)\s*期\s*(上|下)?")
 _SXX_RE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,3})")
 # 集号区间：E01-E10 / E01~E10 / E01至E10（整季打包的另一种写法）
 _EXX_RANGE_RE = re.compile(r"[Ee](\d{1,3})\s*[-~—至]\s*[Ee]?(\d{1,3})")
@@ -133,9 +134,12 @@ def parse_extra(title: str, description: str = "") -> ExtraInfo:
             if m:
                 info.season = _num(m.group(1))
         for m in _PERIOD_RE.finditer(text):
-            periods.add((int(m.group(1)), m.group(2)))
+            pnum = _num(m.group(1))
+            if pnum is None:
+                continue
+            periods.add((pnum, m.group(2)))
             if info.period is None:
-                info.period = int(m.group(1))
+                info.period = pnum
                 info.part = m.group(2)
                 period_span = m.span()
                 period_text = text
@@ -212,7 +216,7 @@ def _episode_matches(ep: TmdbEpisode, info: ExtraInfo) -> bool:
         return False
     name = ep.name or ""
     m = _PERIOD_RE.search(name)
-    if not m or int(m.group(1)) != info.period:
+    if not m or _num(m.group(1)) != info.period:
         return False
     if (m.group(2) or None) != (info.part or None):
         return False
@@ -361,10 +365,12 @@ def find_video_files(root: Path) -> list[Path]:
 
 
 # ---------- 纳入管理的资源（结构化配置，替代旧 rules JSON） ----------
-DEFAULT_INCLUDE = ["加更", "还有加更", "花絮", "预告"]
+DEFAULT_INCLUDE = ["加更", "还有加更", "特别加更", "花絮特辑", "花絮",
+                   "先导", "预告"]
 DEFAULT_EXCLUDE = ["纯享", "Pure"]
-KEYWORD_PRESETS = ["加更", "还有加更", "花絮", "花絮特辑", "预告",
-                   "先导片", "纯享", "抢鲜", "特辑", "Plus", "Pure"]
+KEYWORD_PRESETS = ["加更", "还有加更", "特别加更", "花絮特辑", "花絮",
+                   "预告", "先导片", "先导", "纯享", "抢鲜", "特辑",
+                   "Plus", "Pure"]
 
 # v1.10.0：通知里的画质标记（MP 通知模板的 resource_term）
 _QUALITY_RE = re.compile(r"(?i)\b(2160p|1080p|720p|576p|480p|8k|4k)\b")
