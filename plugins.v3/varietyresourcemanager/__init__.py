@@ -6,7 +6,8 @@ MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还�
 Season 0（Specials）稀疏集号硬链接进媒体库：
   <库>/<剧名> (<年>)/Season 0/<剧名> - S00E189 - 第4季 第7期加更.mkv
 v1.5.4 起：入库后自动调 MP 内核写精确 TMDB nfo；v1.5.5 起可在配置页选 MP 已配置的 Emby 服务器刷新。
-v1.12.1 起：跨季硬链到当前季的文件自动精确刮削 TMDB nfo/jpg（跳过项缺 TMDB nfo 时补刮），并刷新 Emby。
+v1.12.3 起：整期多视频包（如第9期 上/下/加更/还有加更 4 个视频）按文件/描述逐组件解析映射并走跨季库存去重，已有全部组件时跳过整包、只缺部分时只下缺失组件；无法可靠映射时跳过不下载整包。
+v1.12.2 起：定时字段支持 interval:N / every Nm 固定分钟间隔。
 v1.12.0 起：界面不再展示未匹配/待确认记录（数据与 API 保留兼容）。
 """
 from __future__ import annotations
@@ -56,7 +57,10 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    apply_manage_form, sync_managed_form,
                    resource_stats, s0_episode_rows, s0_target_total, safe_name,
                    safe_season_dir, season_label, select_pack_files,
-                   should_retry, status_label, why_none)
+                   should_retry, status_label, why_none,
+                   parse_description_components, component_label,
+                   component_kind, resolve_pack_components,
+                   pack_components_all_present)
 from .qb import QbClient, magnet_hash, validate_torrent_bytes
 from .reconcile import (DEFAULT_FILENAME_FMT, apply_rename_plan,
                         build_rollback_manifest, build_tmdb_episode_map,
@@ -98,7 +102,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.12.2"
+    plugin_version = "1.12.3"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -708,7 +712,7 @@ class VarietyResourceManager(_PluginBase):
                 break
         specials = self._specials_for(res) if res.get("tmdb_id") else []
         # v1.11.0：跨季去重清单（记录已入库 + 媒体库 S0/SN 实际文件）
-        inventory = self._cross_season_inventory(res)
+        inventory = self._cross_season_inventory(res, records)
         # 收集候选并按目标集分组
         groups: dict = {}
         seen_keys = set()
@@ -748,6 +752,13 @@ class VarietyResourceManager(_PluginBase):
                     and info.extra_type and inventory_has(
                         inventory, info.period, info.part,
                         info.extra_type):
+                stats["exists"] += 1
+                continue
+            # v1.12.3：整期多视频包——描述已枚举的组件（含上/下/加更/还有加更）
+            # 全部在库存时跳过整个资源；只缺部分组件则进入选集，仅下载缺失组件
+            if info.collection and pack_components_all_present(
+                    torrent.description or "", res["include"],
+                    res["exclude"], inventory):
                 stats["exists"] += 1
                 continue
             stats["matched"] += 1
@@ -806,6 +817,7 @@ class VarietyResourceManager(_PluginBase):
                           episode=None) -> str:
         torrent = ctx.torrent_info
         tmdb_id = res.get("tmdb_id")
+        self._active_records = records
         existing = records.get(key) or {}
         if episode is None and existing.get("s0_episode"):
             ep_title = existing.get("ep_title") or ""
@@ -854,6 +866,18 @@ class VarietyResourceManager(_PluginBase):
             self._emit("exists", res,
                        f"{res['title']} S00E{episode.episode_number:02d} 已入库跳过",
                        f"源种子：{torrent.title}（{torrent.site_name}）")
+            return "exists"
+        # v1.12.3：整期多视频包，描述枚举组件全部已在库存 → 整包跳过
+        if info.collection and pack_components_all_present(
+                torrent.description or "", res.get("include") or [],
+                res.get("exclude") or [],
+                self._cross_season_inventory(res, records)):
+            record["status"] = "exists"
+            records[key] = record
+            self._emit("exists", res,
+                       f"{res['title']} 第{info.period}期整包组件已存在跳过",
+                       f"源种子：{torrent.title}（{torrent.site_name}）\n"
+                       "描述枚举的组件均已在库存，不重复下载整包。")
             return "exists"
         # v1.9.6：同季同期整包跨站去重（如馒头/彩虹岛同含第9期花絮特辑）：
         # 已有同季同期整包在下载/待整理/已入库时，别站的整包不再重复下载
@@ -1485,7 +1509,7 @@ class VarietyResourceManager(_PluginBase):
         if not info_hash:
             return None
         if is_collection:
-            wanted = self._select_pack_files(client, info_hash, res)
+            wanted = self._select_pack_files(client, info_hash, res, torrent)
             if wanted is None:
                 logger.warning("综艺资源管理器：整包选文件失败，已移除任务稍后重试")
                 client.delete_torrent(info_hash)
@@ -1501,9 +1525,11 @@ class VarietyResourceManager(_PluginBase):
         return info_hash
 
     def _select_pack_files(self, client, info_hash: str,
-                           res: dict) -> Optional[list[int]]:
+                           res: dict, torrent=None) -> Optional[list[int]]:
         """整包选文件：只给目标文件设优先级 1、其余 0（v1.9.2）。
 
+        v1.12.3：传入整包标题/描述用于多视频包逐组件映射，并按跨季库存
+        过滤已存在的同期同上下同类型组件（已有组件不再设优先级 1）。
         返回选中文件 id 列表；[]=包内没有目标文件；None=选文件失败。
         """
         files = client.wait_torrent_files(info_hash, retries=3, interval=0.5)
@@ -1522,9 +1548,12 @@ class VarietyResourceManager(_PluginBase):
                 fid = f.get("id", idx)
             pairs.append((int(fid), f.get("name") or ""))
         specials = self._specials_for(res) if res.get("tmdb_id") else []
+        inventory = self._cross_season_inventory(res)
         wanted, items = select_pack_files(
             pairs, res.get("include") or [], res.get("exclude") or [],
-            specials, res.get("season"))
+            specials, res.get("season"), inventory=inventory,
+            title=getattr(torrent, "title", "") if torrent else "",
+            description=getattr(torrent, "description", "") if torrent else "")
         if not wanted:
             return []
         wanted_set = set(wanted)
@@ -1818,11 +1847,15 @@ class VarietyResourceManager(_PluginBase):
             return None
         return show_dir / safe_season_dir(self._season_dir_fmt, season)
 
-    def _cross_season_inventory(self, res: dict) -> dict:
+    def _cross_season_inventory(self, res: dict,
+                                records: Optional[dict] = None) -> dict:
         """v1.11.0 跨季去重：记录里已入库路径 + 媒体库 S0/SN 实际文件。"""
         files: list[str] = []
         mine = {str(res.get("key")), str(res.get("sub_id"))}
-        for rec in (self.get_data("records") or {}).values():
+        all_records = (records if records is not None
+                       else (getattr(self, "_active_records", None)
+                             or self.get_data("records") or {}))
+        for rec in all_records.values():
             if not isinstance(rec, dict) or str(rec.get("sub_id")) not in mine:
                 continue
             for f in rec.get("files") or []:

@@ -93,6 +93,16 @@ _SXX_RE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,3})")
 _EXX_RANGE_RE = re.compile(r"[Ee](\d{1,3})\s*[-~—至]\s*[Ee]?(\d{1,3})")
 # 「含还有加更+加更+花絮特辑」式打包标注：单种子含多类型内容
 _BUNDLE_RE = re.compile(r"含[^】\]]*(?:\+|＋|、|/)")
+# v1.12.3：整期多视频包标注（「（4个视频）」/多视频包/上/下/加更/还有加更 枚举）
+_MULTI_VIDEO_RE = re.compile(
+    r"[（(]\s*[0-9一二三四五六七八九十]+\s*个视频\s*[）)]"
+    r"|多(?:个)?视频|多视频包|整期多视频")
+_VIDEO_COUNT_RE = re.compile(
+    r"[（(]\s*([0-9一二三四五六七八九十]+)\s*个视频\s*[）)]")
+_TYPE_WORD_TO_CANON: dict[str, str] = {}
+for _canon, _words in EXTRA_TYPES:
+    for _w in _words:
+        _TYPE_WORD_TO_CANON.setdefault(_w.lower(), _canon)
 
 
 def _type_occurrences(text: str) -> list[tuple[int, int, str]]:
@@ -115,6 +125,131 @@ def _type_occurrences(text: str) -> list[tuple[int, int, str]]:
                     found.append((idx, end, canonical))
                 start = idx + 1
     return sorted(found)
+
+
+def _component_token(token: str) -> Optional[tuple[Optional[str], Optional[str]]]:
+    """单个词 → (part, extra_type)；无法识别返回 None。
+
+    「上/下」映射 part；衍生类型词映射 extra_type（长词优先，
+    「还有加更」不会误成「加更」）。「加更篇」等带后缀也识别类型。
+    """
+    text = (token or "").strip(" \t\r\n【】[]()（）|/、,，+＋:：·-—_*#.")
+    if not text:
+        return None
+    if text in ("上", "下"):
+        return (text, None)
+    low = text.lower()
+    if low in _TYPE_WORD_TO_CANON:
+        return (None, _TYPE_WORD_TO_CANON[low])
+    occ = _type_occurrences(text)
+    if len(occ) == 1:
+        return (None, occ[0][2])
+    return None
+
+
+def _parse_component_chunk(chunk: str) -> Optional[tuple[Optional[str], Optional[str]]]:
+    """解析一个以 /、+ 等分隔的组件片段（如「上 加更」= 上+加更）。"""
+    text = (chunk or "").strip(" \t\r\n【】[]()（）|")
+    if not text:
+        return None
+    tokens = [t for t in re.split(r"\s+", text) if t]
+    parts: list[str] = []
+    types: list[str] = []
+    for tok in tokens:
+        tok = re.sub(r"^(?:含|包含|配有|附|整期|打包)+", "", tok).strip()
+        if not tok:
+            continue
+        if tok in ("上", "下"):
+            parts.append(tok)
+            continue
+        parsed = _component_token(tok)
+        if parsed and parsed[1] and parsed[1] not in types:
+            types.append(parsed[1])
+    if parts and types:
+        return (parts[0], types[0])
+    if parts:
+        return (parts[0], None)
+    if types:
+        return (None, types[0])
+    return None
+
+
+def parse_description_components(description: str) -> dict:
+    """从副标题解析整期包组件列表（v1.12.3）。
+
+    例：「第四季/Natural High | 第9期 上/下/加更/还有加更（4个视频）| ...」
+    → {period: 9, season: 4, count: 4, components: [
+         {part: "上", extra_type: None}, {part: "下", extra_type: None},
+         {part: None, extra_type: "加更"}, {part: None, extra_type: "还有加更"}]}。
+    无「第N期」或描述不成列表时 components 为空，不猜期号。
+    """
+    text = description or ""
+    season = None
+    sm = _SEASON_RE.search(text)
+    if sm:
+        season = _num(sm.group(1))
+    m = _PERIOD_RE.search(text)
+    count_m = _VIDEO_COUNT_RE.search(text)
+    expected = _num(count_m.group(1)) if count_m else None
+    if not m:
+        return {"period": None, "season": season, "count": expected,
+                "components": []}
+    period = _num(m.group(1))
+    first_part = m.group(2)
+    tail = text[m.end():]
+    # 「第9期 上/下/...」正则会把紧跟的「上」吃进 part；后面跟分隔符时
+    # 它是独立组件，否则与后续类型合成同一组件（如「第1期上 加更」）
+    standalone_part = first_part if re.match(
+        r"^\s*[/、,，+＋|]", tail) else None
+    combine_part = first_part if (first_part and not standalone_part) else None
+    # 列表只取期号后第一段（遇到竖线/换行/「（N个视频）」括号即止）
+    stops = [tail.find(sep) for sep in ("|", "\n", "（", "(")]
+    stops = [i for i in stops if i >= 0]
+    if stops:
+        tail = tail[:min(stops)]
+    chunks = re.split(r"[/、,，+＋|]+", tail)
+    comps: list[dict] = []
+    seen: set[tuple] = set()
+    if standalone_part:
+        comps.append({"part": standalone_part, "extra_type": None})
+        seen.add((standalone_part, None))
+    for chunk in chunks:
+        parsed = _parse_component_chunk(chunk)
+        if parsed is None:
+            continue
+        part, extra_type = parsed
+        if combine_part:
+            part = part or combine_part
+            combine_part = None
+        key = (part, extra_type)
+        if key in seen:
+            continue
+        seen.add(key)
+        comps.append({"part": part, "extra_type": extra_type})
+    if combine_part:
+        key = (combine_part, None)
+        if key not in seen:
+            seen.add(key)
+            comps.append({"part": combine_part, "extra_type": None})
+    return {"period": period, "season": season, "count": expected,
+            "components": comps}
+
+
+def component_label(period: Optional[int], part: Optional[str] = None,
+                    extra_type: Optional[str] = None) -> str:
+    """组件语义标签（用于 include/exclude 匹配与去重展示）。"""
+    label = f"第{period}期" if period is not None else ""
+    label += part or ""
+    if extra_type:
+        label += extra_type
+    elif part:
+        label += "正片"
+    return label
+
+
+def component_kind(extra_type: Optional[str]) -> str:
+    """组件入库 kind：衍生类型原名，正片/上下集记「正片」。"""
+    return extra_type or "正片"
 
 
 def parse_extra(title: str, description: str = "") -> ExtraInfo:
@@ -170,13 +305,22 @@ def parse_extra(title: str, description: str = "") -> ExtraInfo:
             info.extra_type = min(occurrences, key=_distance)[2]
     if info.extra_type is None:
         info.extra_type = info.types_found[0] if info.types_found else None
-    # 合集判定：多期号、打包标注含多个类型，或多集 SxxEyy 打包（v1.9.2）
+    # 合集判定：多期号、打包标注含多个类型，或多集 SxxEyy 打包（v1.9.2），
+    # 或整期多视频包（v1.12.3：描述枚举上/下/加更/还有加更 且（N个视频））
     distinct_types = {c for _, _, c in _type_occurrences(description or "")}
     sxx_eps = {int(m.group(2)) for m in _SXX_RE.finditer(haystack)}
+    desc_pack = parse_description_components(description or "")
+    pack_components = desc_pack.get("components") or []
     if len(periods) > 1 or (_BUNDLE_RE.search(description or "")
                             and len(distinct_types) > 1) \
-            or len(sxx_eps) > 1 or _EXX_RANGE_RE.search(haystack):
+            or len(sxx_eps) > 1 or _EXX_RANGE_RE.search(haystack) \
+            or _MULTI_VIDEO_RE.search(description or "") \
+            or len(pack_components) > 1:
         info.collection = True
+    # 整期多视频包不能猜成单个 part/type（描述已枚举多个组件时清空混合猜测）
+    if info.collection and len(pack_components) > 1:
+        info.part = None
+        info.extra_type = None
     return info
 
 
@@ -212,7 +356,8 @@ def _episode_matches(ep: TmdbEpisode, info: ExtraInfo) -> bool:
     M1 收紧：无期号不自动匹配；集名无季标记时仅当资源季为
     未知/第1季才认（否则可能是往季同名集，进待确认）；类型须精确。
     """
-    if info.period is None or not info.extra_type:
+    if info.period is None or (not info.extra_type
+                               and info.part not in ("上", "下")):
         return False
     name = ep.name or ""
     m = _PERIOD_RE.search(name)
@@ -226,6 +371,9 @@ def _episode_matches(ep: TmdbEpisode, info: ExtraInfo) -> bool:
             return False
     elif info.season not in (None, 1):
         return False
+    if not info.extra_type:
+        # 正片上/下集：集名不能再带衍生类型词（如「第1期上加更」不算正片）
+        return not _type_occurrences(name)
     return _type_exact_in_name(info.extra_type, name)
 
 
@@ -236,34 +384,214 @@ def match_tmdb_special(episodes: Iterable[TmdbEpisode],
     return hits[0] if len(hits) == 1 else None
 
 
+def _pack_video_entries(files: Iterable[tuple[int, str]]) -> list[dict]:
+    entries = []
+    for file_id, name in files or []:
+        if Path(name).suffix.lower() not in VIDEO_EXTS:
+            continue
+        base = parse_extra(Path(name).name, "")
+        entry = {"id": file_id, "name": name, "info": base,
+                 "explicit": bool(base.extra_type or base.part)}
+        entries.append(entry)
+    return entries
+
+
+def resolve_pack_components(files: Iterable[tuple[int, str]],
+                            title: str = "", description: str = "",
+                            season: Optional[int] = None) -> dict:
+    """把整包视频文件映射为 (period, part, extra_type) 组件（v1.12.3）。
+
+    机器可读的文件名（含类型词/第N期上下）逐个精确解析；文件名无语义时
+    （如 彩虹岛 `Natural.High.S04E09a..d`）才按描述枚举的组件列表顺序映射，
+    并要求描述组件数、文件数（若标注 N个视频）与之相符。映射不确定时
+    ambiguous=True，调用方应跳过整包而不是下载整包或重复已有组件。
+
+    返回 {components: {file_id: {period, part, extra_type, season,
+                                 source, name}},
+          ambiguous: bool, description_period, description_season,
+          count, unmapped: [file_id...]}。
+    """
+    entries = _pack_video_entries(files)
+    desc = parse_description_components(description or "")
+    comps = desc.get("components") or []
+    expected = desc.get("count")
+    describe_period = desc.get("period")
+    if season is None:
+        season = parse_extra(title or "", description or "").season
+    mapped: dict = {}
+    explicit = [e for e in entries if e["explicit"]]
+    plain = [e for e in entries if not e["explicit"]]
+    for e in explicit:
+        info = e["info"]
+        period = info.period if info.period is not None else describe_period
+        mapped[e["id"]] = {
+            "period": period, "part": info.part,
+            "extra_type": info.extra_type,
+            "season": info.season if info.season is not None else season,
+            "source": "filename", "name": e["name"],
+        }
+    ambiguous = False
+    ordered_ok = False
+    if plain and comps and len(comps) == len(plain):
+        if expected is None or expected == len(entries):
+            consistent = True
+            for e in plain:
+                info = e["info"]
+                p = info.period if info.period is not None else describe_period
+                if describe_period is not None and p is not None \
+                        and p != describe_period:
+                    consistent = False
+                    break
+            if consistent:
+                for e, comp in zip(plain, comps):
+                    info = e["info"]
+                    mapped[e["id"]] = {
+                        "period": (info.period if info.period is not None
+                                   else describe_period),
+                        "part": comp.get("part"),
+                        "extra_type": comp.get("extra_type"),
+                        "season": (info.season if info.season is not None
+                                   else (desc.get("season")
+                                         if desc.get("season") is not None
+                                         else season)),
+                        "source": "description", "name": e["name"],
+                    }
+                ordered_ok = True
+    if plain and not ordered_ok:
+        # 包内存在无语义文件却无法按描述可靠映射：没有显式组件时整体不安全
+        if not explicit and (comps or expected is not None):
+            ambiguous = True
+    if expected is not None and expected != len(entries) and not explicit:
+        ambiguous = True
+    # 描述称 N 个视频，但与枚举组件数不符时也不能自动顺序猜
+    if expected is not None and comps and len(comps) != expected \
+            and not explicit:
+        ambiguous = True
+    unmapped = [e["id"] for e in entries if e["id"] not in mapped]
+    return {"components": mapped, "ambiguous": ambiguous,
+            "description_period": describe_period,
+            "description_season": desc.get("season"),
+            "count": expected, "unmapped": unmapped}
+
+
+def _inventory_has(inv: Optional[dict], period: Optional[int],
+                   part: Optional[str], kind: Optional[str]) -> bool:
+    """与 reconcile.inventory_has 同口径（core 不反向依赖 reconcile）。"""
+    if not inv or period is None:
+        return False
+    for item in inv.get("items") or []:
+        try:
+            if int(item.get("period") or 0) != int(period):
+                continue
+        except (TypeError, ValueError):
+            continue
+        if (item.get("part") or None) != (part or None):
+            continue
+        if kind is not None and item.get("kind") != kind:
+            continue
+        return True
+    return False
+
+
+def pack_components_all_present(description: str, include: Iterable[str],
+                                exclude: Iterable[str],
+                                inventory: Optional[dict]) -> bool:
+    """整包描述枚举的（符合资源规则的）组件是否在库存中全部已存在。
+
+    描述组件数须完整（若有「N个视频」计数须与枚举数一致）；库存为空/
+    无相关组件都返回 False（不凭猜测跳过）。
+    """
+    parsed = parse_description_components(description or "")
+    comps = parsed.get("components") or []
+    period = parsed.get("period")
+    expected = parsed.get("count")
+    if not comps or period is None:
+        return False
+    if expected is not None and expected != len(comps):
+        return False
+    relevant = [c for c in comps
+                if match_include_exclude(component_label(
+                    period, c.get("part"), c.get("extra_type")),
+                    include, exclude)]
+    if not relevant:
+        return False
+    return all(_inventory_has(
+        inventory, period, c.get("part"), component_kind(c.get("extra_type")))
+        for c in relevant)
+
+
+def _match_component_to_special(specials: Iterable[TmdbEpisode],
+                                comp: dict, season: Optional[int]
+                                ) -> Optional[TmdbEpisode]:
+    if not specials:
+        return None
+    info = ExtraInfo(season=comp.get("season") if comp.get("season")
+                     is not None else season,
+                     period=comp.get("period"), part=comp.get("part"),
+                     extra_type=comp.get("extra_type"))
+    return match_tmdb_special(specials, info)
+
+
 def select_pack_files(files: Iterable[tuple[int, str]],
                       include: Iterable[str], exclude: Iterable[str],
                       specials: Iterable[TmdbEpisode],
-                      season: Optional[int] = None
+                      season: Optional[int] = None,
+                      inventory: Optional[dict] = None,
+                      title: str = "", description: str = ""
                       ) -> tuple[list[int], list[dict]]:
     """整包里只挑要下载的文件（v1.9.2，配合 qB「暂停加种→设文件优先级」）。
 
     参考 MP 下载链的选集机制：不整包下载，只选视频文件里同时满足
-    ① 文件名命中 include/exclude 规则、② 能唯一匹配 TMDB Season 0 某集
-    的文件。返回 (选中的文件索引列表, 选中明细)；都没命中返回 ([], [])，
-    调用方应移除任务、不下载整包。
+    ① 文件名/组件语义命中 include/exclude 规则、② 能唯一匹配 TMDB Season 0
+    某集、③ 跨季库存里还没有同 期号+上下+类型 的文件（v1.12.3）。
+    整期多视频包按文件名语义或描述枚举逐组件映射；映射不可靠时不猜、
+    返回 ([], []) 让调用方移除任务，绝不整包/重复已有组件下载。
+    返回 (选中的文件索引列表, 选中明细)；都没命中返回 ([], [])。
     """
+    pairs = list(files or [])
+    resolution = resolve_pack_components(pairs, title, description, season)
+    if resolution.get("ambiguous"):
+        return [], []
+    mapped = resolution.get("components") or {}
     wanted: list[int] = []
     items: list[dict] = []
-    for file_id, name in files:
+    for file_id, name in pairs:
         if Path(name).suffix.lower() not in VIDEO_EXTS:
             continue
-        if not match_include_exclude(name, include, exclude):
+        comp = mapped.get(file_id)
+        if comp is not None:
+            semantic = component_label(comp.get("period"), comp.get("part"),
+                                       comp.get("extra_type"))
+            filter_text = f"{name} {semantic}"
+        else:
+            semantic = ""
+            filter_text = name
+        if not match_include_exclude(filter_text, include, exclude):
             continue
-        info = parse_extra(Path(name).name, "")
-        if info.season is None:
-            info.season = season
-        ep = match_tmdb_special(specials, info) if specials else None
-        if ep is None:
-            continue
+        if comp is None:
+            info = parse_extra(Path(name).name, "")
+            if info.season is None:
+                info.season = season
+            ep = match_tmdb_special(specials, info) if specials else None
+            if ep is None:
+                continue
+        else:
+            period = comp.get("period")
+            part = comp.get("part")
+            extra_type = comp.get("extra_type")
+            if inventory and period is not None and _inventory_has(
+                    inventory, period, part, component_kind(extra_type)):
+                continue
+            ep = _match_component_to_special(specials, comp, season)
+            if ep is None:
+                continue
         wanted.append(file_id)
         items.append({"id": file_id, "name": name,
-                      "s0_episode": ep.episode_number, "ep_title": ep.name})
+                      "s0_episode": ep.episode_number, "ep_title": ep.name,
+                      "period": comp.get("period") if comp else None,
+                      "part": comp.get("part") if comp else None,
+                      "extra_type": (comp.get("extra_type")
+                                     if comp else None)})
     return wanted, items
 
 
