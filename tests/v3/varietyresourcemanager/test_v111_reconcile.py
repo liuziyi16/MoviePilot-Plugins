@@ -371,6 +371,32 @@ def test_api_link_s0_preview_apply_skip(tmp_path):
     assert res2["data"]["created"] == [] and len(res2["data"]["skipped"]) == 1
 
 
+def test_api_link_s0_apply_scrapes_created_and_repairs_skip(tmp_path):
+    plugin, _ = _api_plugin(tmp_path)
+    scraped = []
+    plugin._scrape_and_refresh = lambda record: scraped.append(record)
+    s0 = tmp_path / "lib" / "现在就出发 (2023)" / "Season 0"
+    src = _touch(s0 / "现在就出发 - S00E138 - 第4季 第1期加更.mkv", "v")
+    _touch(s0 / "现在就出发 - S00E138 - 第4季 第1期加更.jpg", "jpg")
+    res = plugin.api_link_s0_apply(payload={"sub_id": "35", "confirm": True})
+    assert res["success"], res
+    assert res["data"]["scraped"] == 1
+    assert res["data"]["jpg_copied"] == 1
+    dst = Path(res["data"]["created"][0]["dst"])
+    assert dst.with_suffix(".jpg").read_text() == "jpg"
+    assert str(scraped[-1]["tmdb_id"]) == "231620"
+    assert [f["dst"] for f in scraped[-1]["files"]] == [str(dst)]
+    # 跳过项若缺 TMDB nfo（如只有 Emby 占位 nfo），再次 apply 自动补刮
+    nfo = dst.with_suffix(".nfo")
+    nfo.write_text("<episodedetails><title>占位</title></episodedetails>")
+    res2 = plugin.api_link_s0_apply(payload={"sub_id": "35", "confirm": True})
+    assert res2["data"]["created"] == [] and res2["data"]["scraped"] == 1
+    # 已有 TMDB nfo 的跳过项不重复刮削
+    nfo.write_text('<episodedetails><uniqueid type="tmdb">7430495</uniqueid></episodedetails>')
+    res3 = plugin.api_link_s0_apply(payload={"sub_id": "35", "confirm": True})
+    assert res3["data"]["scraped"] == 0
+
+
 def test_run_once_skips_candidate_already_present_across_seasons(tmp_path):
     contexts = [_ctx("Natural High S04E07 Plus 1080p",
                      "现在就出发 第四季 第7期 加更",

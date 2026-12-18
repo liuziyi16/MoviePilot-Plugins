@@ -6,6 +6,7 @@ MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还�
 Season 0（Specials）稀疏集号硬链接进媒体库：
   <库>/<剧名> (<年>)/Season 0/<剧名> - S00E189 - 第4季 第7期加更.mkv
 v1.5.4 起：入库后自动调 MP 内核写精确 TMDB nfo；v1.5.5 起可在配置页选 MP 已配置的 Emby 服务器刷新。
+v1.12.1 起：跨季硬链到当前季的文件自动精确刮削 TMDB nfo/jpg（跳过项缺 TMDB nfo 时补刮），并刷新 Emby。
 v1.12.0 起：界面不再展示未匹配/待确认记录（数据与 API 保留兼容）。
 """
 from __future__ import annotations
@@ -96,7 +97,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.12.0"
+    plugin_version = "1.12.1"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -2324,9 +2325,54 @@ class VarietyResourceManager(_PluginBase):
                 created.append({**item, "mode": mode})
             except Exception as err2:  # noqa: BLE001
                 failed.append({**item, "error": str(err2)})
+        # v1.12.1：新硬链的 S4 文件同样要精确刮削（TMDB nfo/jpg），
+        # 否则只剩 Emby 扫出来的占位 nfo；已链过但缺 TMDB nfo 的跳过项也补刮。
+        scrape_files = [{"dst": c["dst"]} for c in created]
+        for item in skipped:
+            try:
+                src, dst = Path(item["src"]), Path(item["dst"])
+                if not (src.exists() and dst.exists()):
+                    continue
+                st_src, st_dst = os.stat(src), os.stat(dst)
+                if (st_src.st_dev, st_src.st_ino) != (st_dst.st_dev, st_dst.st_ino):
+                    continue
+                nfo = dst.with_suffix(".nfo")
+                if nfo.exists() and 'type="tmdb"' in nfo.read_text(
+                        encoding="utf-8", errors="replace"):
+                    continue
+                scrape_files.append({"dst": str(dst)})
+            except OSError:
+                continue
+        scraped = 0
+        if scrape_files:
+            try:
+                self._scrape_and_refresh({"tmdb_id": res.get("tmdb_id"),
+                                          "files": scrape_files})
+                scraped = len(scrape_files)
+            except Exception as err2:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：跨季硬链刮削失败 {err2}")
+        # v1.12.1：TMDB 当前季部分花絮缺 still（刮削不出 jpg），
+        # 用同集 Season 0 源旁 jpg 兜底补一份，仅补缺失、不覆盖已有图片。
+        jpg_copied = 0
+        for item in list(created) + list(skipped):
+            try:
+                src, dst = Path(item["src"]), Path(item["dst"])
+                if not (src.exists() and dst.exists()):
+                    continue
+                st_src, st_dst = os.stat(src), os.stat(dst)
+                if (st_src.st_dev, st_src.st_ino) != (st_dst.st_dev, st_dst.st_ino):
+                    continue
+                src_jpg, dst_jpg = src.with_suffix(".jpg"), dst.with_suffix(".jpg")
+                if dst_jpg.exists() or not src_jpg.exists():
+                    continue
+                dst_jpg.write_bytes(src_jpg.read_bytes())
+                jpg_copied += 1
+            except OSError:
+                continue
         return {"success": not failed, "message": "跨季硬链接完成",
                 "data": {"created": created, "skipped": skipped,
-                         "failed": failed}}
+                         "failed": failed, "scraped": scraped,
+                         "jpg_copied": jpg_copied}}
 
     # ---------- 配置页 / 详情页 ----------
     def get_form(self) -> tuple[list[dict], dict[str, Any]]:
