@@ -273,8 +273,8 @@ class QbClient:
 
     def set_file_priority(self, info_hash: str, file_ids: Iterable[int],
                           priority: int) -> bool:
-        """批量设文件优先级（0=不下载，1=正常）。"""
-        ids = ",".join(str(i) for i in file_ids)
+        """批量设文件优先级（0=不下载，1=正常）。qB 要求多 id 用 | 分隔。"""
+        ids = "|".join(str(i) for i in file_ids)
         if not ids:
             return True
         status, _ = self._authed_request(

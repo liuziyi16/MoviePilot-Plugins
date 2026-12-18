@@ -94,7 +94,7 @@ def test_qb_paused_add_priority_and_resume():
     assert client.set_file_priority(HASH, [1], 1)
     assert client.resume_torrent(HASH)
     prio = [c for c in calls if c[1].endswith("/torrents/filePrio")]
-    assert urllib.parse.parse_qs(prio[0][2].decode())["id"] == ["0,2"]
+    assert urllib.parse.parse_qs(prio[0][2].decode())["id"] == ["0|2"]
     assert urllib.parse.parse_qs(prio[0][2].decode())["priority"] == ["0"]
     assert urllib.parse.parse_qs(prio[1][2].decode())["priority"] == ["1"]
     assert any(c[1].endswith("/torrents/resume") for c in calls)
