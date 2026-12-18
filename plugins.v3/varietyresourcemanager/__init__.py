@@ -10,6 +10,7 @@ v1.5.4 起：入库后自动调 MP 内核写精确 TMDB nfo；v1.5.5 起可在�
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 import urllib.parse
@@ -35,7 +36,8 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    check_path, check_torrent_url, clean_year, dedupe_key,
                    hardlink, is_within, make_event,
                    match_include_exclude, match_tmdb_special, migrate_legacy,
-                   normalize_resource, parse_extra, resource_key,
+                   normalize_resource, parse_extra, parse_torrent_recipe,
+                   recipe_result, resource_key,
                    apply_manage_form, sync_managed_form,
                    resource_stats, s0_episode_rows, s0_target_total, safe_name,
                    safe_season_dir, season_label, select_pack_files,
@@ -74,7 +76,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.9.2"
+    plugin_version = "1.9.3"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -1054,40 +1056,110 @@ class VarietyResourceManager(_PluginBase):
             return QbClient(host, self._qb_username, self._qb_password)
         return None
 
+    @staticmethod
+    def _open_torrent_url(url: str, headers: dict, *, method: str = "GET",
+                          data: bytes | None = None, domain: str = "",
+                          cross_redirect: bool = False, timeout: int = 30):
+        """种子链路单次请求：仅公网 http/https，重定向逐跳校验。
+
+        cross_redirect=True 用于配方换票后的临时下载地址（常 302 到站点 CDN），
+        重定向目标只要求公网 http/https（种子内容仍由 bencode 校验把关）。
+        """
+        import urllib.request
+        if not check_torrent_url(url, domain):
+            raise ValueError("种子链接校验失败（协议/域名/内网地址）")
+
+        class _ValidatedRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                allowed = (check_torrent_url(newurl, "") if cross_redirect
+                           else check_torrent_url(newurl, domain))
+                if not allowed:
+                    raise ValueError("种子链接重定向目标非法，已拒绝")
+                return super().redirect_request(
+                    req, fp, code, msg, headers, newurl)
+
+        req = urllib.request.Request(url, data=data, headers=headers,
+                                     method=method.upper())
+        opener = urllib.request.build_opener(_ValidatedRedirect)
+        return opener.open(req, timeout=timeout)
+
+    def _resolve_recipe_url(self, recipe: dict, site_domain: str,
+                            ua: str, cookie: str) -> str:
+        """执行站点下载配方换票（如馒头 genDlToken），返回临时下载地址。
+
+        换票地址与结果地址都要通过 check_torrent_url；配方载荷内含站点
+        API Key，只在内存中使用，不写日志/不进异常消息。
+        """
+        base_url = str(recipe.get("url") or "")
+        params = recipe.get("params") or {}
+        method = str(params.get("method") or "post").lower()
+        query = params.get("params") if isinstance(params.get("params"), dict) else {}
+        headers = {"User-Agent": ua or "Mozilla/5.0"}
+        extra = params.get("header")
+        if isinstance(extra, dict):
+            for name, value in extra.items():
+                if str(name).lower() != "host":
+                    headers[str(name)] = str(value)
+        if params.get("cookie") and cookie:
+            headers["Cookie"] = cookie
+        url = base_url
+        if query:
+            sep = "&" if "?" in base_url else "?"
+            url = f"{base_url}{sep}{urllib.parse.urlencode(query)}"
+        data = None if method == "get" else b""
+        with self._open_torrent_url(url, headers, method=method, data=data,
+                                    domain=site_domain) as resp:
+            raw = resp.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
+            raise ValueError("换票响应过大")
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeError) as err:
+            raise ValueError("换票响应不是有效 JSON") from err
+        if isinstance(payload, dict) and payload.get("success") is False:
+            raise ValueError("站点换票被拒绝")
+        result = recipe_result(payload, str(params.get("result") or ""))
+        if result and result.startswith("magnet:"):
+            raise ValueError("换票返回磁力链接，暂不支持")
+        if not result or not check_torrent_url(result, ""):
+            raise ValueError("换票未返回有效下载地址")
+        return result
+
     def _fetch_torrent_bytes(self, torrent) -> bytes:
         """进程内带站点 cookie 拉 .torrent（H6 安全校验）。
 
-        仅 http/https、拒绝内网地址、已知站点域名时同后缀、重定向
-        不跨域、响应限 10MB、bencode 结构校验；cookie 绝不保存/记录。
+        支持 MP 下载配方「[base64]URL」（馒头等换票接口）：先换票取临时
+        下载地址（允许 302 到站点 CDN，不携带站点 cookie）再拉种子；
+        普通 enclosure 仍要求同域重定向。仅 http/https、拒绝内网地址、
+        响应限 10MB、bencode 结构校验；cookie 绝不保存/记录。
         """
-        import urllib.request
-        url = getattr(torrent, "enclosure", "") or ""
+        enclosure = getattr(torrent, "enclosure", "") or ""
         site_domain = ""
         for attr in ("site_domain", "site_url", "domain", "site"):
             value = getattr(torrent, attr, "") or ""
             if value and ("." in str(value)):
                 site_domain = str(value)
                 break
-        if not check_torrent_url(url, site_domain):
-            raise ValueError("种子链接校验失败（协议/域名/内网地址）")
-        origin_host = urllib.parse.urlparse(url).hostname or ""
-
-        class _SameDomainRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                new_host = urllib.parse.urlparse(newurl).hostname or ""
-                if not check_torrent_url(newurl, origin_host):
-                    raise ValueError("种子链接重定向跨域，已拒绝")
-                return super().redirect_request(
-                    req, fp, code, msg, headers, newurl)
-
-        headers = {"User-Agent": getattr(torrent, "site_ua", "") or "Mozilla/5.0"}
+        ua = getattr(torrent, "site_ua", "") or "Mozilla/5.0"
         cookie = getattr(torrent, "site_cookie", "") or ""
-        if cookie:
-            headers["Cookie"] = cookie
-        req = urllib.request.Request(url, headers=headers)
-        opener = urllib.request.build_opener(_SameDomainRedirect)
-        with opener.open(req, timeout=30) as resp:
-            content = resp.read(10 * 1024 * 1024 + 1)
+        recipe = parse_torrent_recipe(enclosure)
+        if recipe is not None:
+            url = self._resolve_recipe_url(recipe, site_domain, ua, cookie)
+            # 换票地址多为带签名临时 URL，不把站点 cookie 带给 CDN
+            with self._open_torrent_url(
+                    url, {"User-Agent": ua}, domain=site_domain,
+                    cross_redirect=True) as resp:
+                content = resp.read(10 * 1024 * 1024 + 1)
+        else:
+            if not check_torrent_url(enclosure, site_domain):
+                raise ValueError("种子链接校验失败（协议/域名/内网地址）")
+            origin_host = urllib.parse.urlparse(enclosure).hostname or ""
+            headers = {"User-Agent": ua}
+            if cookie:
+                headers["Cookie"] = cookie
+            with self._open_torrent_url(
+                    enclosure, headers, domain=origin_host) as resp:
+                content = resp.read(10 * 1024 * 1024 + 1)
         if len(content) > 10 * 1024 * 1024:
             raise ValueError("种子文件超过 10MB 上限")
         if not validate_torrent_bytes(content):

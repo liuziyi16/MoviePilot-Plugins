@@ -4,9 +4,11 @@
 """
 from __future__ import annotations
 
+import base64
 import errno
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -771,6 +773,43 @@ def check_torrent_url(url: str, site_domain: str = "") -> bool:
         if host != domain and not host.endswith("." + domain):
             return False
     return True
+
+
+_RECIPE_ENCLOSURE_RE = re.compile(r"^\[([A-Za-z0-9+/=\s]*)\](https?://\S+)$")
+
+
+def parse_torrent_recipe(enclosure: str) -> Optional[dict]:
+    """解析 MP 下载配方「[base64 JSON]URL」（如馒头 genDlToken 换票）。
+
+    返回 {"url": 换票地址, "params": 配方参数}；不是配方返回 None。
+    配方内含站点 API Key，只在当次请求内存中使用，绝不回显/落盘/写日志。
+    """
+    text = (enclosure or "").strip()
+    match = _RECIPE_ENCLOSURE_RE.match(text)
+    if not match:
+        return None
+    encoded, url = match.group(1).strip(), match.group(2)
+    if not encoded:
+        return {"url": url, "params": {}}
+    try:
+        raw = base64.b64decode(encoded.encode("utf-8"))
+        params = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError) as err:
+        raise ValueError("种子下载配方无法解析") from err
+    if not isinstance(params, dict):
+        raise ValueError("种子下载配方格式无效")
+    return {"url": url, "params": params}
+
+
+def recipe_result(payload, result_path: str = "") -> Optional[str]:
+    """按配方 result 字段取换票结果（支持点号路径，如 data.url）。"""
+    data = payload
+    if result_path:
+        for part in str(result_path).split("."):
+            if not isinstance(data, dict):
+                return None
+            data = data.get(part)
+    return data if isinstance(data, str) and data else None
 
 
 def sync_managed_form(resources: list[dict], subs_by_id: dict,
