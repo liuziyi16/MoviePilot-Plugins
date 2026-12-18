@@ -409,6 +409,10 @@ def format_size_text(size) -> str:
     return ""
 
 
+def _kw_safe(key: str) -> str:
+    return re.sub(r"[^0-9A-Za-z_]+", "_", str(key or "")).strip("_") or "x"
+
+
 def kw_form_field(key: str, field: str) -> str:
     """每剧关键字在配置表单里的字段名（配置页手动输入通道）。
 
@@ -417,8 +421,95 @@ def kw_form_field(key: str, field: str) -> str:
     apply_keyword_form() 同步回 managed_resources。
     """
     prefix = "kw_inc_" if field == "include" else "kw_exc_"
-    safe = re.sub(r"[^0-9A-Za-z_]+", "_", str(key or "")).strip("_") or "x"
-    return prefix + safe
+    return prefix + _kw_safe(key)
+
+
+def kw_pick_field(key: str) -> str:
+    """v1.12.0：S0 候选关键字勾选控件在配置表单里的字段名。"""
+    return "kw_pick_" + _kw_safe(key)
+
+
+_KW_SEASON_PREFIX_RE = re.compile(
+    r"第\s*[0-9一二三四五六七八九十百零]+\s*季")
+_KW_PERIOD_PREFIX_RE = re.compile(
+    r"第\s*[0-9一二三四五六七八九十百零]+\s*期")
+_KW_PART_BRACKET_RE = re.compile(
+    r"[（(【\[]\s*[上下]\s*[）)】\]]")
+
+
+def extract_s0_keyword_candidates(titles: Iterable[str]) -> list[str]:
+    """从 TMDB Season 0 单集标题提取衍生类型关键字候选（v1.12.0）。
+
+    去掉「第X季」「第N期」前缀（阿拉伯/中文数字、可带空格），保留尾部
+    衍生类型词；规范化去掉括号/首尾的「上」「下」及标点，去重保序。
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in titles or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        text = _KW_SEASON_PREFIX_RE.sub(" ", text)
+        text = _KW_PERIOD_PREFIX_RE.sub(" ", text)
+        text = _KW_PART_BRACKET_RE.sub(" ", text)
+        text = re.sub(r"\s+", "", text)
+        text = text.strip("-_·:：,，、/|")
+        if len(text) >= 3 and text[0] in ("上", "下"):
+            text = text[1:]
+        if len(text) >= 3 and text[-1] in ("上", "下"):
+            text = text[:-1]
+        text = text.strip("-_·:：,，、/|()（）【】[]")
+        if not text or text in ("上", "下") or len(text) > 20:
+            continue
+        if text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def s0_keyword_candidates(titles: Iterable[str],
+                          presets: Optional[Iterable[str]] = None
+                          ) -> list[str]:
+    """S0 标题提取候选；提取不到（无 S0/拉取失败）时回退预置词。"""
+    cands = extract_s0_keyword_candidates(titles)
+    if cands:
+        return cands
+    return list(KEYWORD_PRESETS if presets is None else presets)
+
+
+def apply_keyword_picks(resources: list[dict], config: dict,
+                        snapshot: Optional[dict]) -> tuple[list[dict], dict, bool]:
+    """v1.12.0：把配置页勾选的 S0 候选关键字合并回 include。
+
+    仅当勾选控件相对上次展示值变化时生效，合并「勾选项 + 手动输入框」
+    去重保序；手动输入框单独改动仍走 apply_keyword_form（旧语义）。
+    """
+    snap = dict(snapshot or {})
+    new_snap = dict(snap)
+    changed = False
+    for res in resources:
+        name = kw_pick_field(res.get("key") or "")
+        if name not in config:
+            continue
+        picked = _str_list(config.get(name) or [])
+        text = ",".join(picked)
+        shown_before = snap.get(name)
+        new_snap[name] = text
+        if shown_before is None or str(shown_before) == text:
+            continue
+        man_name = kw_form_field(res.get("key") or "", "include")
+        if man_name in config:
+            manual = _str_list(config.get(man_name) or "")
+        else:
+            manual = list(res.get("include") or [])
+        merged = list(picked)
+        for word in manual:
+            if word not in merged:
+                merged.append(word)
+        if merged != list(res.get("include") or []):
+            res["include"] = merged
+            changed = True
+    return resources, new_snap, changed
 
 
 def apply_keyword_form(resources: list[dict], config: dict,

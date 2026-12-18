@@ -6,7 +6,7 @@ MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还�
 Season 0（Specials）稀疏集号硬链接进媒体库：
   <库>/<剧名> (<年>)/Season 0/<剧名> - S00E189 - 第4季 第7期加更.mkv
 v1.5.4 起：入库后自动调 MP 内核写精确 TMDB nfo；v1.5.5 起可在配置页选 MP 已配置的 Emby 服务器刷新。
-未匹配 TMDB 的进待确认列表，可手动映射。
+v1.12.0 起：界面不再展示未匹配/待确认记录（数据与 API 保留兼容）。
 """
 from __future__ import annotations
 
@@ -48,7 +48,8 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    match_include_exclude, match_tmdb_special, migrate_legacy,
                    normalize_resource, parse_extra, parse_torrent_recipe,
                    recipe_result, resource_key,
-                   apply_keyword_form, format_size_text, kw_form_field,
+                   apply_keyword_form, apply_keyword_picks, format_size_text,
+                   kw_form_field, kw_pick_field, s0_keyword_candidates,
                    resource_term_from_title,
                    apply_manage_form, sync_managed_form,
                    resource_stats, s0_episode_rows, s0_target_total, safe_name,
@@ -81,7 +82,8 @@ def _cleaned_config(config: dict, resources: list) -> dict:
     """
     cleaned = {k: v for k, v in config.items()
                if not k.startswith("res_") and not k.startswith("kw_inc_")
-               and not k.startswith("kw_exc_")}
+               and not k.startswith("kw_exc_")
+               and not k.startswith("kw_pick_")}
     for key in ("_dl_check_pending", "_add_sub_pending",
                 "_add_tmdb_pending", "managed_subs", "rules_text",
                 "add_keyword", "add_title", "add_tmdb_id", "add_year",
@@ -94,7 +96,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.11.0"
+    plugin_version = "1.12.0"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -300,12 +302,19 @@ class VarietyResourceManager(_PluginBase):
             snapshot = self.get_data("kw_form_snapshot") or {}
             resources, new_snapshot, changed = apply_keyword_form(
                 self._resources, config or {}, snapshot)
+            # v1.12.0：S0 候选项勾选（与手动输入合并）
+            pick_snap = self.get_data("kw_pick_snapshot") or {}
+            resources, new_pick_snap, pick_changed = apply_keyword_picks(
+                resources, config or {}, pick_snap)
+            changed = changed or pick_changed
             if changed:
                 self._resources = resources
                 self.save_data("managed_resources", resources)
-                logger.info("综艺资源管理器：已应用配置页手动输入的关键字")
+                logger.info("综艺资源管理器：已应用配置页的关键字设置")
             if new_snapshot != snapshot:
                 self.save_data("kw_form_snapshot", new_snapshot)
+            if new_pick_snap != pick_snap:
+                self.save_data("kw_pick_snapshot", new_pick_snap)
         except Exception as err:  # noqa: BLE001
             logger.warning(f"综艺资源管理器：应用手动关键字失败 {err}")
 
@@ -588,6 +597,20 @@ class VarietyResourceManager(_PluginBase):
     def _specials_available(self, res: dict) -> bool:
         """S0 是否可用（M9）：无 tmdb_id 视为不可用（只能待确认）。"""
         return bool(res.get("tmdb_id")) and bool(self._specials_for(res))
+
+    def _keyword_candidates(self, res: dict) -> list[str]:
+        """v1.12.0：从 TMDB Season 0 单集标题提取包含关键字候选。
+
+        复用 _specials_cached 的 24h 持久缓存（内存→s0_cache→回源），
+        避免每次打开配置页都打 TMDB；无 tmdb_id/拉取失败时回退预置词。
+        """
+        try:
+            episodes, _stale = self._specials_cached(res)
+            titles = [ep.name for ep in episodes if ep.name]
+            return s0_keyword_candidates(titles)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：提取 S0 关键字候选失败 {err}")
+            return s0_keyword_candidates([])
 
     # ---------- 主流程 ----------
     def run_once(self) -> None:
@@ -2400,7 +2423,7 @@ class VarietyResourceManager(_PluginBase):
                       **{"persistent-hint": True}),
                 field("VSwitch", "download_when_s0_unavailable",
                       "S0 不可用时仍下载", md=6,
-                      hint="关=只记录待确认，S0 恢复后自动下载",
+                      hint="关=仅记录不下载，S0 恢复后自动下载",
                       **{"persistent-hint": True}),
             ]},
             {"component": "VRow", "content": [
@@ -2431,30 +2454,46 @@ class VarietyResourceManager(_PluginBase):
         # 并把这两个字段写进 kw_form_snapshot（只应用「与上次展示值不同」
         # 的字段，避免数据页上的改动被旧快照覆盖）。
         kw_fields: dict[str, Any] = {}
+        kw_pick_fields: dict[str, Any] = {}
         kw_rows = []
         for res in list(getattr(self, "_resources", None) or []):
-            inc_name = kw_form_field(res.get("key") or "", "include")
-            exc_name = kw_form_field(res.get("key") or "", "exclude")
+            key = res.get("key") or ""
+            inc_name = kw_form_field(key, "include")
+            exc_name = kw_form_field(key, "exclude")
+            pick_name = kw_pick_field(key)
             kw_fields[inc_name] = ",".join(res.get("include") or [])
             kw_fields[exc_name] = ",".join(res.get("exclude") or [])
-            show = res.get("title") or res.get("key") or ""
+            candidates = self._keyword_candidates(res)
+            selected = [w for w in (res.get("include") or [])
+                        if w in candidates]
+            kw_pick_fields[pick_name] = selected
+            show = res.get("title") or key or ""
             kw_rows.append({
                 "component": "VRow", "props": {"class": "mt-1"},
                 "content": [
                     field("VTextField", inc_name, f"{show} · 包含关键字",
-                          md=6, hint="留空=包含全收",
+                          md=4, hint="手动输入，留空=包含全收",
+                          **{"persistent-hint": True}),
+                    field("VSelect", pick_name,
+                          f"{show} · S0 候选关键字（勾选）", md=4,
+                          items=[{"title": c, "value": c}
+                                 for c in candidates],
+                          multiple=True, chips=True, clearable=True,
+                          hint="来自 TMDB Season 0 单集标题",
                           **{"persistent-hint": True}),
                     field("VTextField", exc_name, f"{show} · 排除关键字",
-                          md=6, hint="留空=不排除",
+                          md=4, hint="留空=不排除",
                           **{"persistent-hint": True}),
                 ]})
+        self.save_data("kw_pick_snapshot",
+                       {k: ",".join(v) for k, v in kw_pick_fields.items()})
         if kw_rows:
             basic.append({"component": "VAlert", "props": {
                 "type": "info", "variant": "tonal", "class": "mt-3",
                 "title": "每剧关键字（手动输入）",
-                "text": "逗号或空格分隔；留空=包含全收/排除不排除。"
-                        "保存后同步到数据页规则；数据页的预设按钮"
-                        "可快捷切换，自定义词请在本页填写后保存。"}})
+                "text": "候选项从 TMDB Season 0 单集标题自动提取，"
+                        "勾选后与手动输入合并（逗号/空格/顿号分隔，去重）；"
+                        "留空=包含全收/排除不排除。保存后同步到数据页规则。"}})
             basic.extend(kw_rows)
         self.save_data("kw_form_snapshot", kw_fields)
 
@@ -2475,6 +2514,8 @@ class VarietyResourceManager(_PluginBase):
         }
         # v1.10.0：每剧关键字文本框的初始值（GET form 合并 model 用）
         defaults.update(kw_fields)
+        # v1.12.0：S0 候选关键字勾选控件初始值
+        defaults.update(kw_pick_fields)
         return form, defaults
 
     def get_page(self) -> list[dict]:
@@ -2608,8 +2649,6 @@ class VarietyResourceManager(_PluginBase):
                  f" / {len(self._resources)}", "primary"),
             tile("已入库", agg["organized"], "success"),
             tile("下载中", agg["downloading"], "info"),
-            tile("待确认", agg["pending"],
-                 "warning" if agg["pending"] else None),
             tile("失败", agg["failed"],
                  "error" if agg["failed"] else None),
             tile("记录总数", len(records)),
@@ -2678,7 +2717,7 @@ class VarietyResourceManager(_PluginBase):
                 if f.get("dst2"):
                     lines.append(f"第二链接：{f['dst2']}")
             if r.get("unresolved_files"):
-                lines.append("待确认文件："
+                lines.append("未整理文件："
                              + "、".join(r["unresolved_files"]))
             return lines
 
@@ -2720,8 +2759,6 @@ class VarietyResourceManager(_PluginBase):
                              sum(1 for row in rows
                                  if row["status"] == "missing")
                              if rows else "—", md=2),
-                        tile("待确认", stats["pending"],
-                             "warning" if stats["pending"] else None, md=2),
                         tile("失败", stats["failed"],
                              "error" if stats["failed"] else None, md=2),
                     ]},
@@ -2741,10 +2778,6 @@ class VarietyResourceManager(_PluginBase):
                 elif s0_stale:
                     extra.append(chip("集列表为缓存数据", "warning"))
                 panel = [card(res_header(res, extra), body)]
-                shown_eps = {row["episode_number"] for row in rows}
-                unmatched = [r for r in mine
-                             if not r.get("s0_episode")
-                             or int(r["s0_episode"]) not in shown_eps]
                 if rows:
                     ep_panels = []
                     for row in rows[:200]:
@@ -2823,22 +2856,6 @@ class VarietyResourceManager(_PluginBase):
                     panel.append(alert(
                         "TMDB Season 0 中没有符合当前关键字规则的集，"
                         "检查包含/排除关键字与默认季设置。", "warning"))
-                if unmatched:
-                    panel.append(card(
-                        [span("未匹配记录"),
-                         chip(f"{len(unmatched)} 条", "warning")],
-                        [div([chip(
-                            f"S00E{r['s0_episode']:02d}"
-                            if r.get("s0_episode") else "S00E??",
-                            "warning"),
-                            span(r.get("ep_title") or r.get("title")
-                                 or "")], "mb-1")
-                         for r in unmatched[:20]]
-                        + [div([span(
-                            "未对上 TMDB 集号或不在规则范围内，"
-                            "可用 API /pending/map 手动映射。")],
-                            "text-caption text-medium-emphasis mt-2")],
-                        cls=""))
                 res_panels.append({
                     "component": "VExpansionPanel",
                     "props": {"value": res["key"]},
