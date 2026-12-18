@@ -2,7 +2,26 @@
 
 MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还有加更/花絮/预告/先导片等）。
 
-## v1.10.0 更新（当前）
+## v1.11.0 更新（当前）
+- **TMDB 集号校对（默认只读预览）**：按当前季 TMDB 真实集号（稀疏集号、中文
+  数字期号 `第十期` 都识别）核对媒体库文件名。`GET /reconcile/preview` 返回
+  diff/conflict 汇总，`POST /reconcile/apply`（需 `confirm=true`）才执行改名。
+- **安全改名**：同一 base 的 `.mkv` + `.nfo` + `.jpg` + `.strm` 等捆绑文件一起
+  改名；两阶段改名支持互换链（E01↔E03）；目标已存在记为 `conflict` 绝不覆盖；
+  每次改名写回滚清单到插件数据 `reconcile_manifests`，
+  `POST /reconcile/rollback` 可一键还原。
+- **Season 0 → 当前季跨季硬链接**：`GET /link_s0/preview` /
+  `POST /link_s0/apply`（`confirm=true`）把 Season 0 里能解析的加更/花絮
+  按 期号+上下+类型 映射到当前季官方集号（如 `S00E138 第4季 第1期加更` →
+  `S04E03 第1期加更`），只创建不覆盖，已存在跳过。
+- **下载前跨季去重**：已有同季同期同类型内容（记录里已入库或媒体库 S0/SN
+  实际文件）时，同一期号+上下+类型的候选直接跳过，不再重复下载。
+- **API**：`GET /tmdb_map?sub_id=`（TMDB 当前季集号映射，24h 缓存，
+  `refresh=1` 强制回源）、`/reconcile/*`、`/link_s0/*`；均沿用 `auth: bear`。
+- **默认识别词补充**：`特别加更`、`先导`、`花絮特辑` 加入默认包含；支持
+  中文数字期号（第十期上/下）。
+
+## v1.10.0 更新
 - **通知对齐 MP**：下载（`downloadAdded`）与入库（`organizeSuccess`）两类通知
   复用 MP「设置 → 通知」里已配置的通知模板，传入与 MP 同名的模板变量
   （`title_year`/`season_episode`/`type`/`site_name`/`resource_term`/`size`/
