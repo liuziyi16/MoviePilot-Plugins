@@ -65,6 +65,50 @@ def test_add_torrent_bytes_no_tag():
     assert b"tags" not in add[3]
 
 
+def test_add_torrent_waits_for_info_visibility(monkeypatch):
+    """暂停加种后任务延迟可见：轮询到出现再返回 hash，不误报加种失败。"""
+    import qb as qbmod
+    monkeypatch.setattr(qbmod.time, "sleep", lambda _s: None)
+    calls = []
+
+    def fake(method, url, headers, body):
+        calls.append((method, url, headers, body))
+        if url.endswith("/api/v2/auth/login"):
+            return 200, {"Set-Cookie": "SID=abc; path=/"}, b"Ok."
+        if url.endswith("/api/v2/torrents/add"):
+            return 200, {}, b"Ok."
+        if "/api/v2/torrents/info?hashes=" in url:
+            seen = len([c for c in calls if "/torrents/info?hashes=" in c[1]])
+            if seen < 3:
+                return 200, {}, b"[]"
+            return 200, {}, json.dumps([{"hash": HASH, "state": "pausedDL"}]).encode()
+        return 404, {}, b""
+
+    client = QbClient("http://qb:8080", "u", "p", transport=fake)
+    assert client.add_torrent(content=TORRENT, save_path="/dl",
+                              paused=True) == HASH
+    assert len([c for c in calls if "/torrents/info?hashes=" in c[1]]) == 3
+    add = [c for c in calls if c[1].endswith("/torrents/add")][0]
+    assert b'name="paused"' in add[3] and b'name="stopped"' in add[3]
+
+
+def test_add_torrent_gives_up_when_never_visible(monkeypatch):
+    import qb as qbmod
+    monkeypatch.setattr(qbmod.time, "sleep", lambda _s: None)
+
+    def fake(method, url, headers, body):
+        if url.endswith("/api/v2/auth/login"):
+            return 200, {"Set-Cookie": "SID=abc; path=/"}, b"Ok."
+        if url.endswith("/api/v2/torrents/add"):
+            return 200, {}, b"Ok."
+        if "/api/v2/torrents/info?hashes=" in url:
+            return 200, {}, b"[]"
+        return 404, {}, b""
+
+    client = QbClient("http://qb:8080", "u", "p", transport=fake)
+    assert client.add_torrent(content=TORRENT, save_path="/dl") is None
+
+
 def test_poll_complete_and_files():
     fake = FakeQb()
     client = QbClient("http://qb:8080", "u", "p", transport=fake)

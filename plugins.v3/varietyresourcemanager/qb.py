@@ -208,10 +208,15 @@ class QbClient:
         if status not in (200, 202) or body.strip().startswith(b"Fails"):
             return None
         if info_hash:
-            state, _ = self.torrent_info_result(info_hash)
-            if state == "missing":
+            # 加种成功后任务可能延迟出现在 torrents/info（实测暂停加种要等
+            # 数秒才查得到）：轮询确认，避免把已加进去的任务当失败又留孤儿
+            state = "missing"
+            for _ in range(10):
                 state, _ = self.torrent_info_result(info_hash)
-            if state == "missing":
+                if state != "missing":
+                    break
+                time.sleep(0.5)
+            if state != "ok":
                 return None
         return info_hash
 
