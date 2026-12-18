@@ -264,3 +264,138 @@ def test_cross_season_inventory_and_has(tmp_path):
     assert not rc.inventory_has(inv, 1, None, "花絮特辑")
     assert not rc.inventory_has(inv, 99, None, "加更")
     assert rc.inventory_has(None, 1, None, "加更") is False
+
+
+# ---------- 插件 API（v1.11.0） ----------
+sys.path.insert(0, str(ROOT / "tests" / "v3" / "varietyresourcemanager"))
+from test_audit_fixes import _ctx, _make_plugin  # noqa: E402
+
+
+def _stub_season(plugin, episodes, season=4):
+    calls = []
+
+    def fake(tmdb_id, sn):
+        calls.append((tmdb_id, sn))
+        return [TmdbEpisode(e.episode_number, e.name, season)
+                for e in episodes]
+    plugin._fetch_season_episodes = fake
+    return calls
+
+
+def _api_plugin(tmp_path):
+    module, plugin = _make_plugin(tmp_path, search_contexts=[])
+    calls = _stub_season(plugin, [
+        TmdbEpisode(1, "第1期上", 4), TmdbEpisode(3, "第1期加更", 4)])
+    return plugin, calls
+
+
+def test_api_tmdb_map_cache_and_refresh(tmp_path):
+    plugin, calls = _api_plugin(tmp_path)
+    r = plugin.api_tmdb_map(sub_id="35")
+    assert r["success"], r
+    entries = r["data"]["entries"]
+    assert {"episode_number": 3, "name": "第1期加更", "period": 1,
+            "part": None, "kind": "加更", "tmdb_season": 4, "season": 4} \
+        in entries
+    assert len(calls) == 1
+    assert plugin.api_tmdb_map(sub_id="35")["success"]
+    assert len(calls) == 1  # 命中 24h 缓存
+    assert plugin.api_tmdb_map(sub_id="35", refresh=1)["success"]
+    assert len(calls) == 2  # refresh=1 强制回源
+    assert plugin.api_tmdb_map(sub_id="999")["success"] is False
+    assert plugin.api_tmdb_map(sub_id="35", season="abc")["success"] is False
+    # get_api 已注册新端点且 auth=bear
+    paths = {a["path"]: a for a in plugin.get_api()}
+    for p in ("/tmdb_map", "/reconcile/preview", "/reconcile/apply",
+              "/reconcile/rollback", "/link_s0/preview", "/link_s0/apply"):
+        assert p in paths and paths[p]["auth"] == "bear", p
+
+
+def test_api_reconcile_preview_apply_rollback(tmp_path):
+    plugin, _ = _api_plugin(tmp_path)
+    season4 = tmp_path / "lib" / "现在就出发 (2023)" / "Season 4"
+    base = season4 / "现在就出发 - S04E06 - 第1期加更"
+    for ext in (".mkv", ".nfo", ".jpg"):
+        _touch(Path(str(base) + ext), ext)
+    _touch(season4 / "现在就出发 - S04E01 - 第1期上.mkv")
+    prev = plugin.api_reconcile_preview(sub_id="35")
+    assert prev["success"], prev
+    assert prev["data"]["summary"] == {"total": 2, "ok": 1, "rename": 1,
+                                       "conflict": 0, "unknown": 0}
+    assert len(prev["data"]["entries"]) == 1
+    # 未确认不执行
+    denied = plugin.api_reconcile_apply(payload={"sub_id": "35"})
+    assert denied["success"] is False
+    assert (season4 / "现在就出发 - S04E06 - 第1期加更.mkv").exists()
+    done = plugin.api_reconcile_apply(
+        payload={"sub_id": "35", "confirm": True})
+    assert done["success"], done
+    assert len(done["data"]["done"]) == 3
+    new_base = season4 / "现在就出发 - S04E03 - 第1期加更"
+    for ext in (".mkv", ".nfo", ".jpg"):
+        assert Path(str(new_base) + ext).exists()
+    manifest_id = done["data"]["manifest_id"]
+    manifests = plugin._data["reconcile_manifests"]
+    assert manifest_id in manifests and len(manifests[manifest_id]["actions"]) == 3
+    rb = plugin.api_reconcile_rollback(payload={"manifest_id": manifest_id})
+    assert rb["success"], rb
+    for ext in (".mkv", ".nfo", ".jpg"):
+        assert Path(str(base) + ext).exists()
+    assert plugin.api_reconcile_rollback(payload={"manifest_id": "nope"})[
+        "success"] is False
+    # 预览在冲突时不写文件
+    _touch(Path(str(new_base) + ".mkv"), "existing")
+    prev2 = plugin.api_reconcile_preview(sub_id="35")
+    assert prev2["data"]["entries"][0]["status"] == "conflict"
+    assert plugin.api_reconcile_apply(
+        payload={"sub_id": "35", "confirm": True})["data"]["done"] == []
+
+
+def test_api_link_s0_preview_apply_skip(tmp_path):
+    plugin, _ = _api_plugin(tmp_path)
+    s0 = tmp_path / "lib" / "现在就出发 (2023)" / "Season 0"
+    src = _touch(s0 / "现在就出发 - S00E138 - 第4季 第1期加更.mkv", "v")
+    prev = plugin.api_link_s0_preview(sub_id="35")
+    assert prev["success"], prev
+    assert prev["data"]["created"] == 1 and prev["data"]["skipped"] == 0
+    assert plugin.api_link_s0_apply(payload={"sub_id": "35"})["success"] is False
+    res = plugin.api_link_s0_apply(payload={"sub_id": "35", "confirm": True})
+    assert res["success"], res
+    assert len(res["data"]["created"]) == 1 and res["data"]["failed"] == []
+    dst = Path(res["data"]["created"][0]["dst"])
+    assert dst == (tmp_path / "lib" / "现在就出发 (2023)" / "Season 4" /
+                   "现在就出发 - S04E03 - 第1期加更.mkv")
+    assert dst.exists() and src.stat().st_ino == dst.stat().st_ino  # 硬链接
+    # 第二次：目标已存在 → 全部 skip，不重复创建
+    res2 = plugin.api_link_s0_apply(payload={"sub_id": "35", "confirm": True})
+    assert res2["data"]["created"] == [] and len(res2["data"]["skipped"]) == 1
+
+
+def test_run_once_skips_candidate_already_present_across_seasons(tmp_path):
+    contexts = [_ctx("Natural High S04E07 Plus 1080p",
+                     "现在就出发 第四季 第7期 加更",
+                     f"magnet:?xt=urn:btih:{'a' * 40}", seeders=10)]
+    module, plugin = _make_plugin(tmp_path, search_contexts=contexts)
+    # 媒体库 Season 0 已有同季同期同类型的加更 → 跨季去重直接跳过
+    _touch(tmp_path / "lib" / "现在就出发 (2023)" / "Season 0" /
+           "现在就出发 - S00E189 - 第4季 第7期加更.mkv")
+    downloads = []
+    plugin._download = lambda res, ctx: downloads.append(ctx) or "b" * 40
+    plugin.run_once()
+    assert downloads == []
+    assert not any(r.get("status") == "downloading"
+                   for r in (plugin._data.get("records") or {}).values())
+
+
+def test_run_once_reconcile_does_not_affect_notify_keywords(tmp_path):
+    """跨季去重不误伤：同名期号但不同类型（花絮特辑 vs 花絮）仍可下载。"""
+    contexts = [_ctx("Natural High S04E07 Special 1080p",
+                     "现在就出发 第四季 第7期 花絮特辑",
+                     f"magnet:?xt=urn:btih:{'c' * 40}", seeders=10)]
+    module, plugin = _make_plugin(tmp_path, search_contexts=contexts)
+    _touch(tmp_path / "lib" / "现在就出发 (2023)" / "Season 0" /
+           "现在就出发 - S00E191 - 第4季 第7期花絮.mkv")
+    downloads = []
+    plugin._download = lambda res, ctx: downloads.append(ctx) or "d" * 40
+    plugin.run_once()
+    assert len(downloads) == 1

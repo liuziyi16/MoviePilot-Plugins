@@ -14,12 +14,12 @@ from typing import Iterable, Optional
 
 try:  # 作为包内模块导入（宿主）
     from .core import (EXTRA_TYPES, VIDEO_EXTS, TmdbEpisode, _PERIOD_RE,
-                       _SEASON_RE, _SXX_RE, _num, parse_extra, safe_name,
-                       safe_season_dir)
+                       _SEASON_RE, _SXX_RE, _num, find_video_files,
+                       parse_extra, safe_name, safe_season_dir)
 except ImportError:  # 单测：插件目录直接进 sys.path
     from core import (EXTRA_TYPES, VIDEO_EXTS, TmdbEpisode, _PERIOD_RE,  # type: ignore
-                      _SEASON_RE, _SXX_RE, _num, parse_extra, safe_name,
-                      safe_season_dir)
+                      _SEASON_RE, _SXX_RE, _num, find_video_files,
+                      parse_extra, safe_name, safe_season_dir)
 
 KIND_MAIN = "正片"
 DEFAULT_FILENAME_FMT = "{show} - S{season:02d}E{episode:02d} - {title}"

@@ -55,6 +55,11 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    safe_season_dir, season_label, select_pack_files,
                    should_retry, status_label, why_none)
 from .qb import QbClient, magnet_hash, validate_torrent_bytes
+from .reconcile import (DEFAULT_FILENAME_FMT, apply_rename_plan,
+                        build_rollback_manifest, build_tmdb_episode_map,
+                        cross_season_inventory, find_video_files,
+                        inventory_has, plan_s0_to_sn_links, reconcile_diff,
+                        reconcile_plan, reconcile_summary, rollback_manifest)
 
 
 def _is_new_manage_form(config: dict) -> bool:
@@ -671,6 +676,8 @@ class VarietyResourceManager(_PluginBase):
             if contexts:
                 break
         specials = self._specials_for(res) if res.get("tmdb_id") else []
+        # v1.11.0：跨季去重清单（记录已入库 + 媒体库 S0/SN 实际文件）
+        inventory = self._cross_season_inventory(res)
         # 收集候选并按目标集分组
         groups: dict = {}
         seen_keys = set()
@@ -704,6 +711,13 @@ class VarietyResourceManager(_PluginBase):
                 info.season = res.get("season")
             # v1.9.2：规则定了默认季时只收该季候选，防别季整包混进来
             if res.get("season") and info.season and info.season != res["season"]:
+                continue
+            # v1.11.0：跨季去重——已有同期号+上下+类型的内容（S0 或 SN）不再下载
+            if not info.collection and info.period is not None \
+                    and info.extra_type and inventory_has(
+                        inventory, info.period, info.part,
+                        info.extra_type):
+                stats["exists"] += 1
                 continue
             stats["matched"] += 1
             existing = records.get(key)
@@ -1670,6 +1684,127 @@ class VarietyResourceManager(_PluginBase):
             return 1
         return 0
 
+    # ---------- v1.11.0：TMDB 集号校对 / 跨季硬链接 ----------
+    _SEASON_CACHE_TTL = 24 * 3600
+
+    def _find_resource(self, sub_id: str = "",
+                       key: str = "") -> Optional[dict]:
+        want = str(sub_id or key or "").strip()
+        if not want:
+            return None
+        for res in self._resources:
+            if want in (str(res.get("key")), str(res.get("sub_id"))):
+                return res
+        return None
+
+    def _fetch_season_episodes(self, tmdb_id: int,
+                               season: int) -> list[TmdbEpisode]:
+        """拉 TMDB 某季集列表（TmdbChain 优先，TmdbApi 兜底）。"""
+        raw: list = []
+        try:
+            from app.chain.tmdb import TmdbChain
+            raw = TmdbChain().tmdb_episodes(tmdbid=tmdb_id,
+                                            season=season) or []
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：TmdbChain 取 S{season} 失败 {err}")
+        if not raw:
+            try:
+                from app.modules.themoviedb.tmdbapi import TmdbApi
+                detail = TmdbApi().get_tv_season_detail(tmdb_id,
+                                                        season) or {}
+                raw = (detail.get("episodes") if isinstance(detail, dict)
+                       else getattr(detail, "episodes", None)) or []
+            except Exception as err:  # noqa: BLE001
+                logger.warning(
+                    f"综艺资源管理器：TmdbApi 取 S{season} 失败 {err}")
+        episodes = []
+        for ep in raw:
+            get = (lambda k, d=None: ep.get(k, d)) if isinstance(ep, dict) \
+                else (lambda k, d=None: getattr(ep, k, d))
+            num = get("episode_number")
+            if num is None:
+                continue
+            try:
+                num = int(num)
+            except (TypeError, ValueError):
+                continue
+            episodes.append(TmdbEpisode(episode_number=num,
+                                        name=str(get("name") or ""),
+                                        season_number=season,
+                                        air_date=str(get("air_date") or "")))
+        return episodes
+
+    def _tmdb_season_episodes(self, tmdb_id: int, season: int,
+                              refresh: bool = False) -> list[TmdbEpisode]:
+        """某季集列表：内存无 → 持久缓存(24h) → 回源；refresh 强制回源。"""
+        cache_key = f"{tmdb_id}:{season}"
+        cache = self.get_data("season_cache") or {}
+        item = cache.get(cache_key) or {}
+        episodes = [TmdbEpisode(int(e["episode_number"]),
+                                str(e.get("name") or ""), season,
+                                str(e.get("air_date") or ""))
+                    for e in item.get("episodes") or []
+                    if e.get("episode_number") is not None]
+        if not refresh and episodes and \
+                time.time() - int(item.get("ts") or 0) < self._SEASON_CACHE_TTL:
+            return episodes
+        fresh = self._fetch_season_episodes(tmdb_id, season)
+        if fresh:
+            cache[cache_key] = {
+                "ts": int(time.time()),
+                "episodes": [{"episode_number": e.episode_number,
+                              "name": e.name, "air_date": e.air_date}
+                             for e in fresh]}
+            try:
+                self.save_data("season_cache", cache)
+            except Exception as err:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：季缓存落盘失败 {err}")
+            return fresh
+        return episodes
+
+    def _season_map(self, res: dict, season: int,
+                    refresh: bool = False) -> tuple[list[dict], str]:
+        tmdb_id = res.get("tmdb_id")
+        if not tmdb_id:
+            return [], "资源未绑定 TMDB ID"
+        eps = self._tmdb_season_episodes(int(tmdb_id), int(season), refresh)
+        if not eps:
+            return [], f"TMDB 第 {season} 季无集列表（未收录或网络不可用）"
+        return build_tmdb_episode_map(eps, season=int(season)), ""
+
+    def _show_dir(self, res: dict) -> Optional[Path]:
+        root = self._library_dir or res.get("library_dir") or ""
+        if not root:
+            return None
+        year = clean_year(res.get("year"))
+        name = f"{safe_name(res.get('title'))} ({year})" if year \
+            else safe_name(res.get("title"))
+        return Path(root) / name
+
+    def _season_dir(self, res: dict, season: int) -> Optional[Path]:
+        show_dir = self._show_dir(res)
+        if show_dir is None:
+            return None
+        return show_dir / safe_season_dir(self._season_dir_fmt, season)
+
+    def _cross_season_inventory(self, res: dict) -> dict:
+        """v1.11.0 跨季去重：记录里已入库路径 + 媒体库 S0/SN 实际文件。"""
+        files: list[str] = []
+        mine = {str(res.get("key")), str(res.get("sub_id"))}
+        for rec in (self.get_data("records") or {}).values():
+            if not isinstance(rec, dict) or str(rec.get("sub_id")) not in mine:
+                continue
+            for f in rec.get("files") or []:
+                if isinstance(f, dict) and f.get("dst"):
+                    files.append(f["dst"])
+        show_dir = self._show_dir(res)
+        if show_dir is not None and show_dir.exists():
+            for season in (0, int(res.get("season") or 1)):
+                d = show_dir / safe_season_dir(self._season_dir_fmt, season)
+                if d.exists():
+                    files.extend(str(p) for p in find_video_files(d))
+        return cross_season_inventory(files)
+
     # ---------- API ----------
     def get_api(self) -> list[dict[str, Any]]:
         return [
@@ -1705,6 +1840,24 @@ class VarietyResourceManager(_PluginBase):
             {"path": "/events", "endpoint": self.api_events,
              "methods": ["GET"], "auth": "bear",
              "summary": "订阅活动事件（可按 type/resource 过滤）"},
+            {"path": "/tmdb_map", "endpoint": self.api_tmdb_map,
+             "methods": ["GET"], "auth": "bear",
+             "summary": "当前季 TMDB 集号映射（refresh=1 强制刷新缓存）"},
+            {"path": "/reconcile/preview", "endpoint": self.api_reconcile_preview,
+             "methods": ["GET"], "auth": "bear",
+             "summary": "集号校对预览（只读，返回 diff/conflict 汇总）"},
+            {"path": "/reconcile/apply", "endpoint": self.api_reconcile_apply,
+             "methods": ["POST"], "auth": "bear",
+             "summary": "按校对计划改名（需 confirm=true；写回滚清单）"},
+            {"path": "/reconcile/rollback", "endpoint": self.api_reconcile_rollback,
+             "methods": ["POST"], "auth": "bear",
+             "summary": "按 manifest_id 回滚改名"},
+            {"path": "/link_s0/preview", "endpoint": self.api_link_s0_preview,
+             "methods": ["GET"], "auth": "bear",
+             "summary": "Season 0 衍生集映射到当前季官方集号（只读预览）"},
+            {"path": "/link_s0/apply", "endpoint": self.api_link_s0_apply,
+             "methods": ["POST"], "auth": "bear",
+             "summary": "创建 S0→Season N 跨季硬链接（需 confirm=true，不覆盖）"},
         ]
 
     def api_records(self) -> dict:
@@ -1948,6 +2101,209 @@ class VarietyResourceManager(_PluginBase):
         limit = max(1, min(limit, 500))  # M11 上限
         return {"success": True, "message": "",
                 "data": list(reversed(events[-limit:]))}
+
+    # ---------- v1.11.0 API：集号校对 / 跨季硬链接 ----------
+    def _reconcile_scan(self, res: dict, season: int, path: str = "",
+                        filename_fmt: str = "", strm_dir: str = ""):
+        """主季目录（或指定 path）+ strm 目录里扫视频，生成校对计划。"""
+        episodes, err = self._season_map(res, season)
+        if err:
+            return None, err
+        files: list[str] = []
+        if path:
+            root = Path(path)
+            if root.exists():
+                files = [str(p) for p in find_video_files(root)]
+        else:
+            d = self._season_dir(res, season)
+            if d is not None and d.exists():
+                files = [str(p) for p in find_video_files(d)]
+            strm_root = strm_dir or self._second_link_dir or ""
+            if strm_root:
+                year = clean_year(res.get("year"))
+                show = (f"{safe_name(res.get('title'))} ({year})" if year
+                        else safe_name(res.get("title")))
+                sd = (Path(strm_root) / show
+                      / safe_season_dir(self._season_dir_fmt, season))
+                if sd.exists():
+                    files.extend(str(p) for p in find_video_files(sd))
+        plan = reconcile_plan(files, episodes,
+                              filename_fmt or DEFAULT_FILENAME_FMT,
+                              season=season)
+        return plan, ""
+
+    def api_tmdb_map(self, sub_id: str = "", key: str = "",
+                     season: str = "", refresh: int = 0,
+                     payload: dict = Body(default=None)) -> dict:
+        if payload:
+            sub_id = payload.get("sub_id", sub_id) or ""
+            key = payload.get("key", key) or ""
+            season = payload.get("season", season) or ""
+            refresh = payload.get("refresh", refresh) or 0
+        res = self._find_resource(sub_id=sub_id, key=key)
+        if not res:
+            return {"success": False, "message": "资源不存在", "data": None}
+        try:
+            sn = int(season) if str(season) not in ("", "None") \
+                else int(res.get("season") or 1)
+        except (TypeError, ValueError):
+            return {"success": False, "message": "季号非法", "data": None}
+        entries, err = self._season_map(res, sn, bool(refresh))
+        if err:
+            return {"success": False, "message": err,
+                    "data": {"entries": [], "season": sn, "summary": {}}}
+        return {"success": True, "message": "", "data": {
+            "sub_id": res.get("sub_id"), "key": res.get("key"),
+            "title": res.get("title"), "tmdb_id": res.get("tmdb_id"),
+            "season": sn, "entries": entries}}
+
+    def api_reconcile_preview(self, sub_id: str = "", key: str = "",
+                              path: str = "", strm_dir: str = "",
+                              filename_fmt: str = "",
+                              payload: dict = Body(default=None)) -> dict:
+        if payload:
+            sub_id = payload.get("sub_id", sub_id) or ""
+            key = payload.get("key", key) or ""
+            path = payload.get("path", path) or ""
+            strm_dir = payload.get("strm_dir", strm_dir) or ""
+            filename_fmt = payload.get("filename_fmt", filename_fmt) or ""
+        res = self._find_resource(sub_id=sub_id, key=key)
+        if not res:
+            return {"success": False, "message": "资源不存在", "data": None}
+        season = int(res.get("season") or 1)
+        plan, err = self._reconcile_scan(res, season, path, filename_fmt,
+                                        strm_dir)
+        if err:
+            return {"success": False, "message": err,
+                    "data": {"entries": [], "summary": reconcile_summary([])}}
+        return {"success": True, "message": "", "data": {
+            "key": res.get("key"), "title": res.get("title"),
+            "season": season,
+            "entries": reconcile_diff(plan),
+            "summary": reconcile_summary(plan),
+            "plan": plan}}
+
+    def api_reconcile_apply(self, sub_id: str = "", key: str = "",
+                            path: str = "", filename_fmt: str = "",
+                            confirm: bool = False,
+                            payload: dict = Body(default=None)) -> dict:
+        if payload:
+            sub_id = payload.get("sub_id", sub_id) or ""
+            key = payload.get("key", key) or ""
+            path = payload.get("path", path) or ""
+            filename_fmt = payload.get("filename_fmt", filename_fmt) or ""
+            confirm = bool(payload.get("confirm", confirm))
+        if not confirm:
+            return {"success": False,
+                    "message": "需传 confirm=true 才执行改名（默认只预览）",
+                    "data": None}
+        res = self._find_resource(sub_id=sub_id, key=key)
+        if not res:
+            return {"success": False, "message": "资源不存在", "data": None}
+        season = int(res.get("season") or 1)
+        plan, err = self._reconcile_scan(res, season, path, filename_fmt)
+        if err:
+            return {"success": False, "message": err, "data": None}
+        result = apply_rename_plan(plan)
+        manifest_id = f"{int(time.time())}-{res.get('key')}"
+        manifest = dict(result["rollback"])
+        manifest.update({"id": manifest_id, "key": res.get("key"),
+                         "title": res.get("title"), "season": season,
+                         "created_at": int(time.time()),
+                         "failed": result["failed"]})
+        manifests = dict(self.get_data("reconcile_manifests") or {})
+        manifests[manifest_id] = manifest
+        for old in sorted(manifests)[:-20]:
+            manifests.pop(old, None)
+        self.save_data("reconcile_manifests", manifests)
+        return {"success": not result["failed"], "message": "已改名",
+                "data": {"manifest_id": manifest_id, "done": result["done"],
+                         "failed": result["failed"],
+                         "summary": reconcile_summary(plan)}}
+
+    def api_reconcile_rollback(self, manifest_id: str = "",
+                               payload: dict = Body(default=None)) -> dict:
+        if payload:
+            manifest_id = payload.get("manifest_id", manifest_id) or ""
+        manifests = dict(self.get_data("reconcile_manifests") or {})
+        manifest = manifests.get(manifest_id)
+        if not manifest:
+            return {"success": False, "message": "回滚清单不存在",
+                    "data": None}
+        result = rollback_manifest(manifest)
+        manifest["rolled_back_at"] = int(time.time())
+        manifests[manifest_id] = manifest
+        self.save_data("reconcile_manifests", manifests)
+        return {"success": not result["skipped"], "message": "已回滚",
+                "data": result}
+
+    def _link_s0_plan(self, res: dict, season: int):
+        """扫描 <库>/<剧名 (年)>/Season 0，生成 S0→Season N 硬链接计划。"""
+        episodes, err = self._season_map(res, season)
+        if err:
+            return None, err
+        show_dir = self._show_dir(res)
+        if show_dir is None:
+            return None, "未配置入库目录"
+        s0_dir = show_dir / safe_season_dir(self._season_dir_fmt, 0)
+        s0_files = (find_video_files(s0_dir) if s0_dir.exists() else [])
+        plan = plan_s0_to_sn_links(s0_files, episodes, season,
+                                   show=res.get("title") or "",
+                                   season_dir_fmt=self._season_dir_fmt)
+        return plan, ""
+
+    def api_link_s0_preview(self, sub_id: str = "", key: str = "",
+                            payload: dict = Body(default=None)) -> dict:
+        if payload:
+            sub_id = payload.get("sub_id", sub_id) or ""
+            key = payload.get("key", key) or ""
+        res = self._find_resource(sub_id=sub_id, key=key)
+        if not res:
+            return {"success": False, "message": "资源不存在", "data": None}
+        season = int(res.get("season") or 1)
+        plan, err = self._link_s0_plan(res, season)
+        if err:
+            return {"success": False, "message": err,
+                    "data": {"entries": [], "created": 0, "skipped": 0}}
+        created = sum(1 for p in plan if p["status"] == "ok")
+        skipped = sum(1 for p in plan if p["status"] == "skip")
+        return {"success": True, "message": "", "data": {
+            "key": res.get("key"), "title": res.get("title"),
+            "season": season, "entries": plan,
+            "created": created, "skipped": skipped}}
+
+    def api_link_s0_apply(self, sub_id: str = "", key: str = "",
+                          confirm: bool = False,
+                          payload: dict = Body(default=None)) -> dict:
+        if payload:
+            sub_id = payload.get("sub_id", sub_id) or ""
+            key = payload.get("key", key) or ""
+            confirm = bool(payload.get("confirm", confirm))
+        if not confirm:
+            return {"success": False,
+                    "message": "需传 confirm=true 才创建硬链接（默认只预览）",
+                    "data": None}
+        res = self._find_resource(sub_id=sub_id, key=key)
+        if not res:
+            return {"success": False, "message": "资源不存在", "data": None}
+        season = int(res.get("season") or 1)
+        plan, err = self._link_s0_plan(res, season)
+        if err:
+            return {"success": False, "message": err, "data": None}
+        created, skipped, failed = [], [], []
+        for item in plan:
+            if item["status"] != "ok":
+                if item["status"] == "skip":
+                    skipped.append(item)
+                continue
+            try:
+                mode = hardlink(Path(item["src"]), Path(item["dst"]))
+                created.append({**item, "mode": mode})
+            except Exception as err2:  # noqa: BLE001
+                failed.append({**item, "error": str(err2)})
+        return {"success": not failed, "message": "跨季硬链接完成",
+                "data": {"created": created, "skipped": skipped,
+                         "failed": failed}}
 
     # ---------- 配置页 / 详情页 ----------
     def get_form(self) -> tuple[list[dict], dict[str, Any]]:
