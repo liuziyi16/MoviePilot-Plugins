@@ -468,6 +468,10 @@ class TmdbEpisode:
     name: str
     season_number: int = 0
     air_date: str = ""
+    # v1.13.0：契约/漂移检测按 TMDB episode_id 精确比较
+    tmdb_episode_id: Optional[int] = None
+    overview: str = ""
+    still_path: str = ""
 
 
 def _type_exact_in_name(extra_type: str, name: str) -> bool:

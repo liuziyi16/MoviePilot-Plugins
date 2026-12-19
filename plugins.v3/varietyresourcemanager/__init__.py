@@ -31,6 +31,13 @@ from apscheduler.triggers.cron import CronTrigger
 
 from app.plugins import _PluginBase
 from app.schemas.types import EventType, MediaType
+try:  # v1.13.0：链式整理事件（TransferIntercept / TransferRenameBuild / TransferRename）
+    from app.schemas.types import ChainEventType
+except Exception:  # pragma: no cover - 老版本/测试 stub 环境兜底
+    class ChainEventType:  # type: ignore[no-redef]
+        TransferIntercept = "transfer.intercept"
+        TransferRenameBuild = "transfer.rename.build"
+        TransferRename = "transfer.rename"
 try:  # v1.10.0：MP 通知类型（不同版本叫 MessageType / NotificationType）
     from app.schemas.types import MessageType
 except ImportError:  # pragma: no cover - 老版本/裁剪环境
@@ -69,6 +76,7 @@ from .reconcile import (DEFAULT_FILENAME_FMT, apply_rename_plan,
                         cross_season_inventory, find_video_files,
                         inventory_has, plan_s0_to_sn_links, reconcile_diff,
                         reconcile_plan, reconcile_summary, rollback_manifest)
+from . import canonical
 
 
 def _data_locked(fn):
@@ -230,6 +238,7 @@ class VarietyResourceManager(_PluginBase):
             self.update_config({**config, "onlyonce": False})
             if self.get_state():
                 self.run_once()
+        self._register_chain_events()
 
     def get_state(self) -> bool:
         # v1.5.3 入库根目录下沉到每资源：任一启用资源有入库目录
@@ -241,6 +250,285 @@ class VarietyResourceManager(_PluginBase):
 
     def stop_service(self) -> None:
         pass
+
+    # ---------- v1.13.0：本地编排契约 / 快照 / 单写者事件 ----------
+    def _contracts_store(self) -> dict:
+        store = self.get_data("canonical_contracts") or {}
+        return dict(store) if isinstance(store, dict) else {}
+
+    def _contract_for_resource(self, res: Optional[dict]) -> Optional[dict]:
+        """找受管订阅的本地契约；无契约=未受管（保持旧行为）。"""
+        if not isinstance(res, dict):
+            return None
+        store = self._contracts_store()
+        for key in (str(res.get("key") or ""), str(res.get("sub_id") or "")):
+            if key and key in store:
+                contract = canonical.normalize_contract(store.get(key))
+                if contract:
+                    return contract
+        for raw in store.values():
+            contract = canonical.normalize_contract(raw)
+            if not contract:
+                continue
+            if res.get("sub_id") is not None \
+                    and str(contract.get("sub_id")) == str(res.get("sub_id")):
+                return contract
+            if res.get("key") and contract.get("key") == str(res.get("key")):
+                return contract
+        return None
+
+    def _is_contract_managed(self, res: Optional[dict]) -> bool:
+        return self._contract_for_resource(res) is not None
+
+    def _save_contract(self, contract: dict) -> dict:
+        key = str(contract.get("key") or contract.get("sub_id") or "")
+        store = self._contracts_store()
+        store[key] = contract
+        self.save_data("canonical_contracts", store)
+        return contract
+
+    def _snapshot_season(self, tmdb_id, season: int, episodes: list,
+                         now: Optional[int] = None) -> tuple[dict, bool]:
+        """读取 TMDB 季数据时记录 (fetched_at, content_hash, snapshot)。
+
+        同内容签名不落盘（幂等）；返回 (有效快照, 是否发生写入)。
+        """
+        snap = canonical.build_tmdb_snapshot(tmdb_id, season, episodes, now=now)
+        store = self.get_data("tmdb_snapshots") or {}
+        new_store, changed = canonical.store_snapshot(store, snap)
+        if changed:
+            self.save_data("tmdb_snapshots", new_store)
+        key = canonical.snapshot_key(tmdb_id, season)
+        return (new_store or {}).get(key) or snap, changed
+
+    def _contract_drift_status(self, res: dict, contract: dict,
+                               refresh: bool = True):
+        """当前 TMDB（main 季 + 契约含 S0 时 S0）vs 契约的漂移判定。"""
+        tmdb_id = res.get("tmdb_id") or contract.get("tmdb_id")
+        if not tmdb_id:
+            return None, [], "资源未绑定 TMDB ID"
+        main_season = int(res.get("season") or contract.get("season") or 1)
+        seasons = [main_season]
+        if any(int(e.get("season") or 0) == 0
+               for e in contract.get("entries") or []):
+            seasons.append(0)
+        snaps = []
+        for sn in seasons:
+            episodes = self._tmdb_season_episodes(
+                int(tmdb_id), int(sn), bool(refresh))
+            if not episodes:
+                if sn == main_season:
+                    return None, snaps, (
+                        f"TMDB 第 {sn} 季无集列表（未收录或网络不可用）")
+                continue
+            snap, _changed = self._snapshot_season(
+                int(tmdb_id), int(sn), episodes)
+            snaps.append(snap)
+        return canonical.detect_drift(contract, snaps), snaps, ""
+
+    def _contract_entries_from_tmdb(self, res: dict,
+                                    contract: Optional[dict] = None,
+                                    refresh: bool = True) -> list[dict]:
+        """人工确认新契约版本时的候选条目（来自当前 TMDB 快照）。"""
+        tmdb_id = res.get("tmdb_id") or (contract or {}).get("tmdb_id")
+        if not tmdb_id:
+            return []
+        season = int(res.get("season") or (contract or {}).get("season") or 1)
+        show = res.get("title") or (contract or {}).get("show") or ""
+        year = res.get("year") or (contract or {}).get("year") or ""
+        fmt = self._season_dir_fmt
+        entries = []
+        main_eps = self._tmdb_season_episodes(int(tmdb_id), season, refresh)
+        entries += canonical.entries_from_tmdb_episodes(
+            main_eps, content_season=season, target_season=season,
+            show=show, year=year, season_dir_fmt=fmt)
+        s0_eps = self._tmdb_season_episodes(int(tmdb_id), 0, refresh)
+        entries += canonical.entries_from_tmdb_episodes(
+            s0_eps, content_season=season, target_season=0,
+            show=show, year=year, season_dir_fmt=fmt)
+        # 同内容键去重（保留先出现的一条）
+        seen = set()
+        unique = []
+        for entry in entries:
+            key = tuple(entry.get("content_key") or [])
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(entry)
+        return unique
+
+    def _stage_unmatched_file(self, res: Optional[dict], path: str,
+                              reason: str = "", info=None) -> bool:
+        staging = self.get_data("staging") or []
+        res_key = str((res or {}).get("key") or (res or {}).get("sub_id") or "")
+        new_staging, changed = canonical.stage_unmatched(
+            staging, res_key, str(path or ""), reason, info)
+        if changed:
+            self.save_data("staging", new_staging)
+        return changed
+
+    @staticmethod
+    def _ev_get(obj, name: str, default=None):
+        if isinstance(obj, dict):
+            return obj.get(name, default)
+        return getattr(obj, name, default)
+
+    @staticmethod
+    def _ev_set(obj, name: str, value) -> None:
+        if isinstance(obj, dict):
+            obj[name] = value
+        else:
+            setattr(obj, name, value)
+
+    def _register_chain_events(self) -> None:
+        if getattr(self, "_events_registered", False):
+            return
+        try:
+            for ev_type, handler in (
+                    (ChainEventType.TransferIntercept,
+                     self._on_transfer_intercept),
+                    (ChainEventType.TransferRenameBuild,
+                     self._on_transfer_rename_build),
+                    (ChainEventType.TransferRename,
+                     self._on_transfer_rename)):
+                eventmanager.register(ev_type)(handler)
+            self._events_registered = True
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：注册整理链式事件失败 {err}")
+
+    def _resolve_transfer_event(self, data, filename: str = "",
+                                show_hint: str = ""):
+        """仅当目标是受管剧集且文件名能解析唯一 content_key 时返回契约条目。
+
+        未命中/歧义/非受管媒体一律返回 None（调用方必须原样放行）。
+        """
+        contracts = [canonical.normalize_contract(c)
+                     for c in self._contracts_store().values()]
+        contracts = [c for c in contracts if c]
+        if not contracts or data is None:
+            return None
+        title = str(show_hint or "").strip()
+        if not title:
+            media = self._ev_get(data, "mediainfo")
+            if media is not None:
+                title = str(self._ev_get(media, "title")
+                            or self._ev_get(media, "name") or "").strip()
+        if not title:
+            rename_dict = self._ev_get(data, "rename_dict")
+            if isinstance(rename_dict, dict):
+                title = str(rename_dict.get("title") or "").strip()
+        target_path = str(self._ev_get(data, "target_path")
+                          or self._ev_get(data, "path") or "")
+        if not filename:
+            src = str(self._ev_get(data, "source_path") or "")
+            if not src:
+                item = (self._ev_get(data, "source_item")
+                        or self._ev_get(data, "fileitem"))
+                if item is not None:
+                    src = str(self._ev_get(item, "path")
+                              or self._ev_get(item, "name") or "")
+            filename = src or target_path
+        if not filename:
+            return None
+        matched = []
+        for contract in contracts:
+            show = str(contract.get("show") or contract.get("title") or "")
+            if not show:
+                continue
+            if (title and show == title) \
+                    or (target_path and show in target_path) \
+                    or (show in filename):
+                matched.append(contract)
+        if len(matched) != 1:
+            return None
+        contract = matched[0]
+        default_season = contract.get("season") or 1
+        entry = canonical.resolve_contract_target(
+            contract, filename, default_season=default_season)
+        if entry is None and target_path:
+            entry = canonical.resolve_contract_target(
+                contract, target_path, default_season=default_season)
+        if entry is None:
+            return None
+        return contract, entry
+
+    def _on_transfer_intercept(self, event) -> None:
+        """TransferIntercept：受管目标与契约不符时熔断；其余原样放行。"""
+        try:
+            if not getattr(self, "_enabled", False):
+                return
+            data = getattr(event, "event_data", None)
+            if data is None or self._ev_get(data, "cancel"):
+                return
+            resolved = self._resolve_transfer_event(data)
+            if not resolved:
+                return  # 非受管/未命中/歧义：绝不影响其他媒体
+            _contract, entry = resolved
+            target_path = str(self._ev_get(data, "target_path") or "")
+            expected = Path(entry.get("rel_path") or "").name
+            actual = Path(target_path).name if target_path else ""
+            if expected and actual and expected != actual:
+                self._ev_set(data, "cancel", True)
+                self._ev_set(data, "source", "VarietyResourceManager")
+                self._ev_set(
+                    data, "reason",
+                    f"受管契约目标 S{int(entry.get('season') or 0):02d}"
+                    f"E{int(entry.get('episode') or 0):02d} 应为 {expected}，"
+                    f"实际 {actual}（单写者熔断）")
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：TransferIntercept 处理失败 {err}")
+
+    def _on_transfer_rename_build(self, event) -> None:
+        """TransferRenameBuild：命中受管契约时把契约目标写进 rename_dict。"""
+        try:
+            if not getattr(self, "_enabled", False):
+                return
+            data = getattr(event, "event_data", None)
+            if data is None:
+                return
+            rename_dict = self._ev_get(data, "rename_dict")
+            if not isinstance(rename_dict, dict):
+                return
+            resolved = self._resolve_transfer_event(data)
+            if not resolved:
+                return
+            _contract, entry = resolved
+            season = int(entry.get("season") or 0)
+            rename_dict["season"] = season
+            rename_dict["season_fmt"] = f"S{season:02d}"
+            rename_dict["episode"] = int(entry.get("episode") or 0)
+            rename_dict["episode_title"] = entry.get("title") or ""
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：TransferRenameBuild 处理失败 {err}")
+
+    def _on_transfer_rename(self, event) -> None:
+        """TransferRename：命中受管契约时按契约 rel_path 修正渲染结果。"""
+        try:
+            if not getattr(self, "_enabled", False):
+                return
+            data = getattr(event, "event_data", None)
+            if data is None:
+                return
+            resolved = self._resolve_transfer_event(data)
+            if not resolved:
+                return
+            _contract, entry = resolved
+            rel = str(entry.get("rel_path") or "").strip()
+            if not rel:
+                return
+            expected = Path(rel).name
+            current = str(self._ev_get(data, "render_str") or "")
+            if not current:
+                return
+            current_parent = Path(current).parent
+            expected_str = str(current_parent / expected) \
+                if str(current_parent) not in ("", ".") else expected
+            if current != expected_str:
+                self._ev_set(data, "updated", True)
+                self._ev_set(data, "updated_str", expected_str)
+                self._ev_set(data, "source", "VarietyResourceManager")
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：TransferRename 处理失败 {err}")
 
     # ---------- 纳入管理资源 ----------
     def _subs_by_id(self) -> tuple[dict, bool]:
@@ -1227,6 +1515,49 @@ class VarietyResourceManager(_PluginBase):
             try:
                 from pathlib import Path as _Path
                 p = _Path(dst)
+                contract = self._contract_for_resource(
+                    {"sub_id": record.get("sub_id"), "key": record.get("key")})
+                if contract is not None:
+                    # v1.13.0：受管订阅走契约 NFO（标题锁定 + lockdata=true，
+                    # 不调用 TMDB 全季重抓；图片按 tmdb_episode_id 精确补）
+                    entry = canonical.resolve_by_rel_path(contract, dst)
+                    if entry is None and f.get("content_key"):
+                        ck = list(f.get("content_key") or [])
+                        if len(ck) >= 4:
+                            entry = canonical.contract_lookup(
+                                contract, ck[0], ck[1], ck[2], ck[3])
+                    if entry is None:
+                        logger.warning(
+                            f"综艺资源管理器：受管文件未命中契约，跳过刮削 {dst}")
+                        continue
+                    sig = _hl.sha256((dst + "|" + tmdb_id + "|cv"
+                                      + str(contract.get("contract_version")))
+                                     .encode("utf-8")).hexdigest()[:16]
+                    if done.get(sig):
+                        continue
+                    if not p.exists():
+                        logger.warning(f"综艺资源管理器：刮削目标不存在 {dst}")
+                        continue
+                    nfo = p.with_suffix(".nfo")
+                    nfo_result = canonical.write_locked_nfo(nfo, entry)
+                    snaps = self.get_data("tmdb_snapshots") or {}
+                    img = canonical.precise_image_lookup(snaps, entry)
+                    if img and img.get("still_path"):
+                        still = str(img["still_path"])
+                        if not still.startswith(("http://", "https://")):
+                            sp = _Path(still)
+                            jpg = p.with_suffix(".jpg")
+                            if sp.is_file() and not jpg.exists():
+                                try:
+                                    jpg.write_bytes(sp.read_bytes())
+                                except OSError as err2:
+                                    logger.warning(
+                                        f"综艺资源管理器：精确补图失败 {jpg} {err2}")
+                    done[sig] = True
+                    scraped_paths.append(dst)
+                    if nfo_result.get("status") == "written":
+                        logger.info(f"综艺资源管理器：已按契约写入锁定 NFO {nfo}")
+                    continue
                 sig = _hl.sha256((dst + "|" + tmdb_id).encode("utf-8")).hexdigest()[:16]
                 nfo = p.with_suffix(".nfo")
                 # 已有真 TMDB nfo -> 跳过，避免覆盖用户精修
@@ -1744,6 +2075,7 @@ class VarietyResourceManager(_PluginBase):
             return 0
         specials = self._specials_for(res) if res and res.get("tmdb_id") else []
         linked_srcs = {f.get("src") for f in record.get("files") or []}
+        contract = self._contract_for_resource(res)
         unresolved = []
         new_entries = []  # v1.10.0：本次新硬链成功的条目（用于入库通知）
         for name in video_names:
@@ -1767,35 +2099,69 @@ class VarietyResourceManager(_PluginBase):
                     continue
             # 逐文件定集：文件名自带期号/类型优先；单文件用记录集号
             episode = None
+            contract_entry = None
             file_info = parse_extra(Path(name).name, "")
             if file_info.season is None:
                 file_info.season = record.get("season")
-            if specials and file_info.period is not None:
-                episode = match_tmdb_special(specials, file_info)
-            if episode is None and len(video_names) == 1 \
-                    and record.get("s0_episode"):
-                episode = TmdbEpisode(record["s0_episode"],
-                                      record.get("ep_title") or "")
+            if contract is not None:
+                # v1.13.0：受管订阅只认本地契约（单写者），未命中/歧义进 staging
+                contract_entry = canonical.resolve_contract_target(
+                    contract, Path(name).name,
+                    default_season=contract.get("season"))
+                if contract_entry is None:
+                    unresolved.append(name)
+                    continue
+                try:
+                    episode = TmdbEpisode(
+                        int(contract_entry.get("episode") or 0),
+                        str(contract_entry.get("title") or ""),
+                        int(contract_entry.get("season") or 0))
+                except (TypeError, ValueError):
+                    unresolved.append(name)
+                    continue
+            else:
+                if specials and file_info.period is not None:
+                    episode = match_tmdb_special(specials, file_info)
+                if episode is None and len(video_names) == 1 \
+                        and record.get("s0_episode"):
+                    episode = TmdbEpisode(record["s0_episode"],
+                                          record.get("ep_title") or "")
             if episode is None:
                 unresolved.append(name)
                 continue
             # v1.8.0：全局入库根目录优先；记录/资源上的旧值仅作兼容回退，
             # 防止历史快照盖住用户在设置页改过的新目录。
-            dst = build_target_path(
-                self._library_dir
-                or record.get("library_dir")
-                or (res or {}).get("library_dir"),
-                record["show"], record["year"], 0,
-                episode.episode_number, episode.name,
-                src.suffix, self._season_dir_fmt)
+            root = Path(self._library_dir
+                        or record.get("library_dir")
+                        or (res or {}).get("library_dir") or "")
+            target_season = int(contract_entry.get("season") or 0) \
+                if contract_entry else 0
+            dst = None
+            rel = (contract_entry or {}).get("rel_path") or ""
+            if rel and str(root):
+                candidate = root / rel
+                if is_within(candidate, root):
+                    dst = candidate
+            if dst is None:
+                dst = build_target_path(
+                    self._library_dir
+                    or record.get("library_dir")
+                    or (res or {}).get("library_dir"),
+                    record["show"], record["year"], target_season,
+                    episode.episode_number, episode.name,
+                    src.suffix, self._season_dir_fmt)
             mode = hardlink(src, dst)
             entry = {"src": str(src), "dst": str(dst), "mode": mode,
                      "s0_episode": episode.episode_number,
                      "ep_title": episode.name}
+            if contract_entry is not None:
+                entry["contract_version"] = contract.get("contract_version")
+                entry["content_key"] = list(contract_entry.get("content_key")
+                                            or [])
             if self._second_link_dir:
                 dst2 = build_target_path(
-                    self._second_link_dir, record["show"], record["year"], 0,
-                    episode.episode_number, episode.name,
+                    self._second_link_dir, record["show"], record["year"],
+                    target_season, episode.episode_number, episode.name,
                     src.suffix, self._season_dir_fmt)
                 entry["dst2"] = str(dst2)
                 entry["mode2"] = hardlink(src, dst2)
@@ -1819,13 +2185,24 @@ class VarietyResourceManager(_PluginBase):
             changed = set(prev_unresolved) != set(unresolved)
             record["status"] = "pending_downloaded"
             record["unresolved_files"] = unresolved
+            # v1.13.0：未匹配/未知文件只登记 staging（不猜号/不移动/不覆盖/不删除）
+            for uname in unresolved:
+                try:
+                    self._stage_unmatched_file(
+                        res, str(save_path / uname),
+                        reason="contract_unmatched" if contract
+                        else "unmatched")
+                except Exception as err:  # noqa: BLE001
+                    logger.warning(f"综艺资源管理器：登记 staging 失败 {uname} {err}")
             if not any(p.get("key") == record.get("key") for p in pending):
                 pending.append(record)
             if changed:
                 # INV-03：unresolved 集合首次出现/变化才通知，避免每轮重复
                 self._emit("pending", res,
                            f"{record['show']} 有 {len(unresolved)} 个文件待确认",
-                           "逐文件匹配 TMDB Season 0 失败，未自动入库：\n"
+                           ("受管契约未命中/歧义，未自动入库（已进 staging）：\n"
+                            if contract else
+                            "逐文件匹配 TMDB Season 0 失败，未自动入库：\n")
                            + "\n".join(unresolved))
             return 1 if new_entries else 0
         if not new_entries:
@@ -1908,11 +2285,23 @@ class VarietyResourceManager(_PluginBase):
                 num = int(num)
             except (TypeError, ValueError):
                 continue
-            episodes.append(TmdbEpisode(episode_number=num,
-                                        name=str(get("name") or ""),
-                                        season_number=season,
-                                        air_date=str(get("air_date") or "")))
+            episodes.append(TmdbEpisode(
+                episode_number=num,
+                name=str(get("name") or ""),
+                season_number=season,
+                air_date=str(get("air_date") or ""),
+                tmdb_episode_id=self._episode_id(get),
+                overview=str(get("overview") or ""),
+                still_path=str(get("still_path") or "")))
         return episodes
+
+    @staticmethod
+    def _episode_id(get) -> Optional[int]:
+        raw = get("tmdb_episode_id") or get("episode_id") or get("id")
+        try:
+            return int(raw) if raw not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
 
     def _tmdb_season_episodes(self, tmdb_id: int, season: int,
                               refresh: bool = False) -> list[TmdbEpisode]:
@@ -1922,7 +2311,12 @@ class VarietyResourceManager(_PluginBase):
         item = cache.get(cache_key) or {}
         episodes = [TmdbEpisode(int(e["episode_number"]),
                                 str(e.get("name") or ""), season,
-                                str(e.get("air_date") or ""))
+                                str(e.get("air_date") or ""),
+                                tmdb_episode_id=(int(e["tmdb_episode_id"])
+                                                 if e.get("tmdb_episode_id")
+                                                 not in (None, "") else None),
+                                overview=str(e.get("overview") or ""),
+                                still_path=str(e.get("still_path") or ""))
                     for e in item.get("episodes") or []
                     if e.get("episode_number") is not None]
         if not refresh and episodes and \
@@ -1933,7 +2327,10 @@ class VarietyResourceManager(_PluginBase):
             cache[cache_key] = {
                 "ts": int(time.time()),
                 "episodes": [{"episode_number": e.episode_number,
-                              "name": e.name, "air_date": e.air_date}
+                              "name": e.name, "air_date": e.air_date,
+                              "tmdb_episode_id": e.tmdb_episode_id,
+                              "overview": e.overview,
+                              "still_path": e.still_path}
                              for e in fresh]}
             try:
                 self.save_data("season_cache", cache)
@@ -1950,6 +2347,11 @@ class VarietyResourceManager(_PluginBase):
         eps = self._tmdb_season_episodes(int(tmdb_id), int(season), refresh)
         if not eps:
             return [], f"TMDB 第 {season} 季无集列表（未收录或网络不可用）"
+        # v1.13.0：每次读取 TMDB 季数据记录快照签名（同签名不重复落盘）
+        try:
+            self._snapshot_season(int(tmdb_id), int(season), eps)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：记录 TMDB 快照失败 {err}")
         return build_tmdb_episode_map(eps, season=int(season)), ""
 
     def _show_dir(self, res: dict) -> Optional[Path]:
@@ -2042,6 +2444,18 @@ class VarietyResourceManager(_PluginBase):
             {"path": "/link_s0/apply", "endpoint": self.api_link_s0_apply,
              "methods": ["POST"], "auth": "bear",
              "summary": "创建 S0→Season N 跨季硬链接（需 confirm=true，不覆盖）"},
+            {"path": "/contracts", "endpoint": self.api_contracts,
+             "methods": ["GET"], "auth": "bear",
+             "summary": "v1.13.0 本地编排契约列表（只读）"},
+            {"path": "/contract", "endpoint": self.api_contract,
+             "methods": ["GET"], "auth": "bear",
+             "summary": "读取受管订阅契约（字段/版本/条目）"},
+            {"path": "/contract/confirm", "endpoint": self.api_contract_confirm,
+             "methods": ["POST"], "auth": "bear",
+             "summary": "人工确认新契约版本（需 confirm=true，版本只增）"},
+            {"path": "/staging", "endpoint": self.api_staging,
+             "methods": ["GET"], "auth": "bear",
+             "summary": "未匹配/未知文件 staging（待确认，不移动不删除）"},
         ]
 
     def api_records(self) -> dict:
@@ -2311,17 +2725,28 @@ class VarietyResourceManager(_PluginBase):
         return any(is_within(target, root) for root in roots)
 
     def _reconcile_scan(self, res: dict, season: int, path: str = "",
-                        filename_fmt: str = "", strm_dir: str = ""):
-        """主季目录（或指定 path）+ strm 目录里扫视频，生成校对计划。"""
+                        filename_fmt: str = "", strm_dir: str = "",
+                        contract: Optional[dict] = None):
+        """主季目录（或指定 path）+ strm 目录里扫视频，生成校对计划。
+
+        v1.13.0：受管订阅的集号映射源来自本地契约（单写者），不读 live TMDB。
+        """
         roots = self._reconcile_roots(res)
         # INV-09：path/strm_dir 白名单 resolve 校验，防扫描/改名任意目录
         if path and not self._path_in_roots(path, roots):
             return None, "path 不在允许的入库/第二链接目录内"
         if strm_dir and not self._path_in_roots(strm_dir, roots):
             return None, "strm_dir 不在允许的入库/第二链接目录内"
-        episodes, err = self._season_map(res, season)
-        if err:
-            return None, err
+        managed = contract if contract is not None \
+            else self._contract_for_resource(res)
+        if managed is not None:
+            episodes = canonical.contract_episode_map(
+                managed, target_season=season)
+            err = ""
+        else:
+            episodes, err = self._season_map(res, season)
+            if err:
+                return None, err
         files: list[str] = []
         if path:
             root = Path(path)
@@ -2384,6 +2809,40 @@ class VarietyResourceManager(_PluginBase):
         if not res:
             return {"success": False, "message": "资源不存在", "data": None}
         season = int(res.get("season") or 1)
+        contract = self._contract_for_resource(res)
+        if contract is not None:
+            # v1.13.0：受管预览只读：契约 vs 当前 TMDB 差异（不移动文件）
+            drift, _snaps, derr = self._contract_drift_status(
+                res, contract, refresh=True)
+            if derr:
+                return {"success": False, "message": derr,
+                        "data": {"entries": [], "summary": reconcile_summary([]),
+                                 "managed": True}}
+            plan, err = self._reconcile_scan(
+                res, season, path, filename_fmt, strm_dir, contract=contract)
+            if err:
+                return {"success": False, "message": err,
+                        "data": {"entries": [], "summary": reconcile_summary([]),
+                                 "managed": True}}
+            confirmed = canonical.is_contract_confirmed(contract)
+            blocked = bool(drift["detected"]) or not confirmed
+            block_reason = canonical.drift_block_reason(drift) \
+                if drift["detected"] else (
+                    "" if confirmed else "契约版本未经人工确认，禁止 apply")
+            return {"success": True, "message": "", "data": {
+                "key": res.get("key"), "title": res.get("title"),
+                "season": season,
+                "managed": True,
+                "contract_version": contract.get("contract_version"),
+                "confirmed_version": contract.get("confirmed_version"),
+                "contract_confirmed": confirmed,
+                "drift": drift,
+                "low_risk": drift.get("low_risk") or [],
+                "contract_diff": drift.get("summary") or [],
+                "blocked": blocked, "block_reason": block_reason,
+                "entries": reconcile_diff(plan),
+                "summary": reconcile_summary(plan),
+                "plan": plan}}
         plan, err = self._reconcile_scan(res, season, path, filename_fmt,
                                         strm_dir)
         if err:
@@ -2415,6 +2874,64 @@ class VarietyResourceManager(_PluginBase):
         if not res:
             return {"success": False, "message": "资源不存在", "data": None}
         season = int(res.get("season") or 1)
+        contract = self._contract_for_resource(res)
+        if contract is not None:
+            # v1.13.0：漂移熔断 + 未确认版本阻断（绝不自动 adopt/移动）
+            drift, _snaps, derr = self._contract_drift_status(
+                res, contract, refresh=True)
+            if derr:
+                return {"success": False, "message": derr, "data": None}
+            if drift["detected"]:
+                reason = canonical.drift_block_reason(drift)
+                return {"success": False, "blocked": True,
+                        "message": reason,
+                        "data": {"blocked": True, "reason": reason,
+                                 "drift": drift,
+                                 "low_risk": drift.get("low_risk") or [],
+                                 "managed": True,
+                                 "contract_version":
+                                     contract.get("contract_version"),
+                                 "confirmed_version":
+                                     contract.get("confirmed_version"),
+                                 "entries": [], "summary": {}}}
+            if not canonical.is_contract_confirmed(contract):
+                reason = "契约版本未经人工确认，禁止 apply（需 /contract/confirm）"
+                return {"success": False, "blocked": True,
+                        "message": reason,
+                        "data": {"blocked": True, "reason": reason,
+                                 "managed": True,
+                                 "contract_version":
+                                     contract.get("contract_version"),
+                                 "confirmed_version":
+                                     contract.get("confirmed_version"),
+                                 "entries": [], "summary": {}}}
+            plan, err = self._reconcile_scan(
+                res, season, path, filename_fmt, contract=contract)
+            if err:
+                return {"success": False, "message": err, "data": None}
+            result = apply_rename_plan(plan)
+            manifest_id = f"{int(time.time())}-{res.get('key')}"
+            manifest = dict(result["rollback"])
+            manifest.update({"id": manifest_id, "key": res.get("key"),
+                             "title": res.get("title"), "season": season,
+                             "contract_version":
+                                 contract.get("contract_version"),
+                             "created_at": int(time.time()),
+                             "failed": result["failed"]})
+            manifests = dict(self.get_data("reconcile_manifests") or {})
+            manifests[manifest_id] = manifest
+            for old in sorted(manifests)[:-20]:
+                manifests.pop(old, None)
+            self.save_data("reconcile_manifests", manifests)
+            return {"success": not result["failed"], "message": "已改名",
+                    "data": {"manifest_id": manifest_id,
+                             "done": result["done"],
+                             "failed": result["failed"],
+                             "managed": True,
+                             "contract_version":
+                                 contract.get("contract_version"),
+                             "low_risk": drift.get("low_risk") or [],
+                             "summary": reconcile_summary(plan)}}
         plan, err = self._reconcile_scan(res, season, path, filename_fmt)
         if err:
             return {"success": False, "message": err, "data": None}
@@ -2495,11 +3012,21 @@ class VarietyResourceManager(_PluginBase):
             key = payload.get("key", key) or ""
             if "confirm" in payload:
                 confirm = payload.get("confirm")
+        res = self._find_resource(sub_id=sub_id, key=key)
+        contract = self._contract_for_resource(res) if res else None
+        if contract is not None:
+            reason = ("受管订阅已禁用 link_s0/apply：S0 与主季映射由本地编排"
+                      "契约单写者管理，请走 reconcile/preview → 人工确认 → "
+                      "reconcile/apply（漂移熔断期间 blocked）")
+            return {"success": False, "blocked": True, "message": reason,
+                    "data": {"blocked": True, "reason": reason,
+                             "managed": True,
+                             "contract_version":
+                                 contract.get("contract_version")}}
         if not _strict_confirm(confirm):
             return {"success": False,
                     "message": "需传 confirm=true 才创建硬链接（默认只预览）",
                     "data": None}
-        res = self._find_resource(sub_id=sub_id, key=key)
         if not res:
             return {"success": False, "message": "资源不存在", "data": None}
         season = int(res.get("season") or 1)
@@ -2565,6 +3092,134 @@ class VarietyResourceManager(_PluginBase):
                 "data": {"created": created, "skipped": skipped,
                          "failed": failed, "scraped": scraped,
                          "jpg_copied": jpg_copied}}
+
+    # ---------- v1.13.0：契约 API ----------
+    def api_contracts(self, payload: dict = Body(default=None)) -> dict:
+        items = []
+        for _key, raw in self._contracts_store().items():
+            contract = canonical.normalize_contract(raw)
+            if not contract:
+                continue
+            items.append({
+                "key": contract.get("key"),
+                "sub_id": contract.get("sub_id"),
+                "tmdb_id": contract.get("tmdb_id"),
+                "show": contract.get("show"),
+                "season": contract.get("season"),
+                "contract_version": contract.get("contract_version"),
+                "confirmed_version": contract.get("confirmed_version"),
+                "confirmed": canonical.is_contract_confirmed(contract),
+                "entries": len(contract.get("entries") or []),
+                "updated_at": contract.get("updated_at"),
+            })
+        return {"success": True, "message": "", "data": {"items": items,
+                                                         "count": len(items)}}
+
+    def api_contract(self, sub_id: str = "", key: str = "",
+                     payload: dict = Body(default=None)) -> dict:
+        if payload:
+            sub_id = payload.get("sub_id", sub_id) or ""
+            key = payload.get("key", key) or ""
+        res = self._find_resource(sub_id=sub_id, key=key)
+        contract = self._contract_for_resource(res) if res else None
+        if contract is None:
+            store = self._contracts_store()
+            for want in (key, sub_id):
+                if want and want in store:
+                    contract = canonical.normalize_contract(store[want])
+                    if contract:
+                        break
+        if contract is None:
+            return {"success": False, "message": "契约不存在", "data": None}
+        return {"success": True, "message": "", "data": {
+            "contract": contract,
+            "contract_version": contract.get("contract_version"),
+            "confirmed_version": contract.get("confirmed_version"),
+            "confirmed": canonical.is_contract_confirmed(contract),
+            "entry_count": len(contract.get("entries") or []),
+            "history_count": len(contract.get("history") or [])}}
+
+    def api_contract_confirm(self, sub_id: str = "", key: str = "",
+                             confirm: bool = False, reason: str = "",
+                             entries=None,
+                             payload: dict = Body(default=None)) -> dict:
+        if payload:
+            sub_id = payload.get("sub_id", sub_id) or ""
+            key = payload.get("key", key) or ""
+            reason = payload.get("reason", reason) or ""
+            if "confirm" in payload:
+                confirm = payload.get("confirm")
+            if "entries" in payload:
+                entries = payload.get("entries")
+        if not _strict_confirm(confirm):
+            return {"success": False,
+                    "message": "需传 confirm=true 人工确认才能保存/变更契约版本",
+                    "data": None}
+        res = self._find_resource(sub_id=sub_id, key=key)
+        contract = self._contract_for_resource(res) if res else None
+        if contract is None:
+            store = self._contracts_store()
+            for want in (key, sub_id):
+                if want and want in store:
+                    contract = canonical.normalize_contract(store[want])
+                    if contract:
+                        break
+        if contract is None and res is None:
+            return {"success": False, "message": "资源不存在", "data": None}
+        old_version = int((contract or {}).get("contract_version") or 0)
+        if entries is not None:
+            source_entries = list(entries)
+        elif contract is not None and not res:
+            source_entries = list(contract.get("entries") or [])
+        else:
+            try:
+                source_entries = self._contract_entries_from_tmdb(
+                    res or {}, contract, refresh=True)
+            except Exception as err:  # noqa: BLE001
+                return {"success": False,
+                        "message": f"读取 TMDB 契约候选失败 {err}",
+                        "data": None}
+        if not source_entries:
+            return {"success": False, "message": "无可用契约条目",
+                    "data": None}
+        new_contract, err = canonical.confirm_contract_version(
+            contract, source_entries, confirm=True,
+            reason=reason,
+            show=(res or {}).get("title") or (contract or {}).get("show") or "",
+            year=(res or {}).get("year") or (contract or {}).get("year") or "",
+            key=(res or {}).get("key") or (contract or {}).get("key") or key
+            or sub_id,
+            sub_id=(res or {}).get("sub_id") or (contract or {}).get("sub_id")
+            or sub_id,
+            tmdb_id=(res or {}).get("tmdb_id") or (contract or {}).get("tmdb_id"),
+            season=(res or {}).get("season") or (contract or {}).get("season"))
+        if not new_contract:
+            return {"success": False, "message": err, "data": None}
+        self._save_contract(new_contract)
+        return {"success": True, "message": "契约版本已人工确认",
+                "data": {"contract": new_contract,
+                         "previous_version": old_version,
+                         "contract_version":
+                             new_contract.get("contract_version"),
+                         "confirmed_version":
+                             new_contract.get("confirmed_version"),
+                         "entry_count": len(new_contract.get("entries") or [])}}
+
+    def api_staging(self, sub_id: str = "", key: str = "",
+                    payload: dict = Body(default=None)) -> dict:
+        if payload:
+            sub_id = payload.get("sub_id", sub_id) or ""
+            key = payload.get("key", key) or ""
+        items = list(self.get_data("staging") or [])
+        want = str(sub_id or key or "").strip()
+        if want:
+            items = [i for i in items if isinstance(i, dict)
+                     and str(i.get("res_key") or "") == want]
+        pending = sum(1 for i in items if isinstance(i, dict)
+                      and i.get("status") == canonical.STAGING_STATUS_PENDING)
+        return {"success": True, "message": "",
+                "data": {"items": items, "count": len(items),
+                         "pending": pending}}
 
     # ---------- 配置页 / 详情页 ----------
     def get_form(self) -> tuple[list[dict], dict[str, Any]]:
