@@ -79,6 +79,10 @@ from .reconcile import (DEFAULT_FILENAME_FMT, apply_rename_plan,
 from . import canonical
 
 
+# v1.13.0：当前持有链式事件注册的插件实例（热重载去重/防旧实例误摘新 handler）
+_CHAIN_EVENT_OWNER = None
+
+
 def _data_locked(fn):
     """INV-08：API 读改写 records/pending/resources 与 run_once 共享锁。"""
     @functools.wraps(fn)
@@ -249,7 +253,11 @@ class VarietyResourceManager(_PluginBase):
         return bool(self._enabled and self._download_dir and has_library)
 
     def stop_service(self) -> None:
-        pass
+        # v1.13.0：热重载/停用前摘除链式事件 handler，避免重复 reload 累积。
+        try:
+            self._unregister_chain_events()
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：注销整理链式事件失败 {err}")
 
     # ---------- v1.13.0：本地编排契约 / 快照 / 单写者事件 ----------
     def _contracts_store(self) -> dict:
@@ -380,19 +388,55 @@ class VarietyResourceManager(_PluginBase):
         else:
             setattr(obj, name, value)
 
+    def _chain_event_handlers(self):
+        return (
+            (ChainEventType.TransferIntercept, self._on_transfer_intercept),
+            (ChainEventType.TransferRenameBuild, self._on_transfer_rename_build),
+            (ChainEventType.TransferRename, self._on_transfer_rename),
+        )
+
+    def _unregister_chain_events(self) -> None:
+        global _CHAIN_EVENT_OWNER
+        # 若已有更新实例接管事件，旧实例 stop 不得误摘新实例的 handler。
+        if _CHAIN_EVENT_OWNER is not None and _CHAIN_EVENT_OWNER is not self:
+            self._events_registered = False
+            return
+        remover = getattr(eventmanager, "remove_event_listener", None)
+        disabler = getattr(eventmanager, "disable_event_handler", None)
+        if callable(remover):
+            for ev_type, handler in self._chain_event_handlers():
+                try:
+                    remover(ev_type, handler)
+                except Exception:  # noqa: BLE001
+                    pass
+        elif callable(disabler):
+            for _ev_type, handler in self._chain_event_handlers():
+                try:
+                    disabler(handler)
+                except Exception:  # noqa: BLE001
+                    pass
+        self._events_registered = False
+        if _CHAIN_EVENT_OWNER is self:
+            _CHAIN_EVENT_OWNER = None
+
     def _register_chain_events(self) -> None:
-        if getattr(self, "_events_registered", False):
+        global _CHAIN_EVENT_OWNER
+        if getattr(self, "_events_registered", False) and \
+                _CHAIN_EVENT_OWNER is self:
             return
         try:
-            for ev_type, handler in (
-                    (ChainEventType.TransferIntercept,
-                     self._on_transfer_intercept),
-                    (ChainEventType.TransferRenameBuild,
-                     self._on_transfer_rename_build),
-                    (ChainEventType.TransferRename,
-                     self._on_transfer_rename)):
+            remover = getattr(eventmanager, "remove_event_listener", None)
+            for ev_type, handler in self._chain_event_handlers():
+                # 重复 reload 时先移除同标识旧 handler（eventmanager 按
+                # module+class+method 标识），即使宿主实现是追加也不累积。
+                if callable(remover):
+                    try:
+                        remover(ev_type, handler)
+                    except Exception:  # noqa: BLE001
+                        pass
                 eventmanager.register(ev_type)(handler)
             self._events_registered = True
+            _CHAIN_EVENT_OWNER = self
         except Exception as err:  # noqa: BLE001
             logger.warning(f"综艺资源管理器：注册整理链式事件失败 {err}")
 
@@ -467,7 +511,12 @@ class VarietyResourceManager(_PluginBase):
             target_path = str(self._ev_get(data, "target_path") or "")
             expected = Path(entry.get("rel_path") or "").name
             actual = Path(target_path).name if target_path else ""
-            if expected and actual and expected != actual:
+            # 忽略扩展名，仅按文件名主体（集号/标题）判定；转码 .mkv→.mp4
+            # 不应熔断合法入库，真正的集号/标题不符仍取消。
+            expected_stem = Path(expected).stem if expected else ""
+            actual_stem = Path(actual).stem if actual else ""
+            if expected_stem and actual_stem \
+                    and expected_stem != actual_stem:
                 self._ev_set(data, "cancel", True)
                 self._ev_set(data, "source", "VarietyResourceManager")
                 self._ev_set(
@@ -1540,6 +1589,10 @@ class VarietyResourceManager(_PluginBase):
                         continue
                     nfo = p.with_suffix(".nfo")
                     nfo_result = canonical.write_locked_nfo(nfo, entry)
+                    if nfo_result.get("status") == "skipped":
+                        logger.warning(
+                            f"综艺资源管理器：NFO 保留原文跳过写入 {nfo} "
+                            f"{nfo_result.get('error', '')}")
                     snaps = self.get_data("tmdb_snapshots") or {}
                     img = canonical.precise_image_lookup(snaps, entry)
                     if img and img.get("still_path"):
@@ -3169,16 +3222,28 @@ class VarietyResourceManager(_PluginBase):
         old_version = int((contract or {}).get("contract_version") or 0)
         if entries is not None:
             source_entries = list(entries)
-        elif contract is not None and not res:
+        elif contract is None:
+            return {"success": False,
+                    "message": "新建契约必须显式传 entries（不自动从 TMDB 生成）",
+                    "data": None}
+        elif not res:
             source_entries = list(contract.get("entries") or [])
         else:
             try:
-                source_entries = self._contract_entries_from_tmdb(
+                candidates = self._contract_entries_from_tmdb(
                     res or {}, contract, refresh=True)
             except Exception as err:  # noqa: BLE001
                 return {"success": False,
                         "message": f"读取 TMDB 契约候选失败 {err}",
                         "data": None}
+            # 已有契约未显式传 entries：只保留旧契约已有 content_key 集合，
+            # 避免把未纳入的 S0（TMDB 全量 217 条）自动吸收进新版本。
+            allowed_keys = {
+                tuple(e.get("content_key") or [])
+                for e in contract.get("entries") or []}
+            source_entries = [
+                e for e in candidates
+                if tuple(e.get("content_key") or []) in allowed_keys]
         if not source_entries:
             return {"success": False, "message": "无可用契约条目",
                     "data": None}

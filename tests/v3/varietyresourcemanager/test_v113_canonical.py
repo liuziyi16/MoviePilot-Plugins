@@ -284,8 +284,12 @@ def test_confirm_new_version_then_apply_and_rollback(tmp_path):
     assert plugin.api_reconcile_apply(
         payload={"sub_id": "sub35", "confirm": True})["blocked"] is True
 
+    explicit_entries = plugin._contract_entries_from_tmdb(
+        plugin._resources[0], None, refresh=True)
+    assert len(explicit_entries) == 51
     confirmed = plugin.api_contract_confirm(payload={
         "sub_id": "sub35", "confirm": True,
+        "entries": explicit_entries,
         "reason": "人工确认 20→51"})
     assert confirmed["success"], confirmed
     assert confirmed["data"]["contract_version"] == 2

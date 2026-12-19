@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Iterable, Optional
 from xml.sax.saxutils import escape as _xml_escape
@@ -373,8 +375,11 @@ def detect_drift(contract: Optional[dict], snapshots) -> dict:
                 "reason": "剧照低风险变化（仅预览，按 episode_id 精确补）",
             })
 
-    # 集数突变（如 S4 正片 20 → 51）按目标季统计
+    # 集数突变（如 S4 正片 20 → 51）按目标季统计；S0 是稀疏子集，
+    # 只按已登记 episode_id 检查移季/移集/删除，绝不比较整季总集数。
     for season_num, snap in snap_by_season.items():
+        if int(season_num) <= 0:
+            continue
         contract_count = sum(1 for e in entries
                              if _as_int(e.get("season")) == season_num)
         tmdb_count = len(snap.get("episodes") or [])
@@ -630,6 +635,9 @@ def precise_image_lookup(snapshots, entry_or_episode_id) -> Optional[dict]:
     return None
 
 
+_XML_DECL_RE = re.compile(r"^\s*(<\?xml[^>]*\?>)")
+
+
 def build_nfo_xml(entry: dict, meta: Optional[dict] = None) -> str:
     """受管条目 NFO：标题取自契约且 `lockdata=true`。"""
     entry = normalize_entry(entry or {})
@@ -648,36 +656,109 @@ def build_nfo_xml(entry: dict, meta: Optional[dict] = None) -> str:
         lines.append(
             f'  <uniqueid type="tmdb" default="true">'
             f'{_xml_escape(str(entry["tmdb_episode_id"]))}</uniqueid>')
-    lines.append(f"  <lockdata>{'true' if entry.get('title_locked', True) else 'true'}</lockdata>")
+    lockdata = "true" if entry.get("title_locked", True) else "false"
+    lines.append(f"  <lockdata>{lockdata}</lockdata>")
     lines.append("</episodedetails>")
     return "\n".join(lines) + "\n"
 
 
+def _ensure_child(root: ET.Element, tag: str) -> ET.Element:
+    child = root.find(tag)
+    if child is None:
+        child = ET.SubElement(root, tag)
+    return child
+
+
+def update_nfo_xml(existing_text: str, entry: dict) -> tuple[str, str]:
+    """在已有 NFO 原文上安全更新契约锁定字段，保留其他元素/顺序/文本。
+
+    只改 title / season / episode / lockdata / type=tmdb 的 uniqueid；
+    解析失败返回 (原文, 错误原因)，绝不生成残缺 XML。
+    """
+    entry = normalize_entry(entry or {})
+    try:
+        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+        root = ET.fromstring(existing_text, parser=parser)
+    except Exception as err:  # noqa: BLE001
+        return existing_text, f"XML 解析失败：{err}"
+    if str(root.tag).lower() != "episodedetails":
+        return existing_text, f"根元素不是 episodedetails：{root.tag}"
+
+    title = entry.get("title") or ""
+    if entry.get("title") is not None:
+        _ensure_child(root, "title").text = title
+    season_el = _ensure_child(root, "season")
+    season_el.text = str(int(entry.get("season") or 0))
+    episode_el = _ensure_child(root, "episode")
+    episode_el.text = str(int(entry.get("episode") or 0))
+
+    eid = entry.get("tmdb_episode_id")
+    if eid is not None:
+        tmdb_uid = None
+        for child in root.findall("uniqueid"):
+            if str(child.get("type") or "").lower() == "tmdb":
+                tmdb_uid = child
+                break
+        if tmdb_uid is None:
+            tmdb_uid = ET.SubElement(
+                root, "uniqueid", {"type": "tmdb", "default": "true"})
+        tmdb_uid.set("default", "true")
+        tmdb_uid.text = str(eid)
+
+    lock_el = _ensure_child(root, "lockdata")
+    lock_el.text = "true" if entry.get("title_locked", True) else "false"
+
+    body = ET.tostring(root, encoding="unicode")
+    match = _XML_DECL_RE.match(existing_text)
+    if match:
+        body = match.group(1) + "\n" + body
+    if existing_text.endswith("\n") and not body.endswith("\n"):
+        body += "\n"
+    return body, ""
+
+
+def _backup_nfo(p: Path, now: Optional[int] = None) -> Optional[Path]:
+    ts = time.strftime("%Y%m%d_%H%M%S",
+                       time.localtime(int(now if now is not None
+                                          else time.time())))
+    backup = p.with_name(p.name + ".bak_contract_" + ts)
+    try:
+        backup.write_bytes(p.read_bytes())
+        return backup
+    except OSError:
+        backup = p.with_name(p.name + f".bak_contract_{int(time.time())}")
+        try:
+            backup.write_bytes(p.read_bytes())
+            return backup
+        except OSError:
+            return None
+
+
 def write_locked_nfo(nfo_path, entry: dict, meta: Optional[dict] = None,
                      now: Optional[int] = None) -> dict:
-    """写入/更新受管 NFO；内容相同幂等不写，覆盖前备份 `.bak_contract_*`。"""
+    """写入/更新受管 NFO；内容相同幂等不写，覆盖前备份 `.bak_contract_*`。
+
+    已有 NFO：只安全更新契约锁定字段并保留其余原字段；无法解析时跳过并
+    备份原文，绝不破坏。仅新建 NFO 时用 meta 生成额外字段。
+    """
     p = Path(str(nfo_path))
-    content = build_nfo_xml(entry, meta)
     if p.exists():
         try:
             old = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            old = None
+        except OSError as err:
+            return {"status": "skipped", "path": str(p), "backup": "",
+                    "error": f"读取原 NFO 失败：{err}"}
+        content, parse_err = update_nfo_xml(old, entry)
+        if parse_err:
+            backup = _backup_nfo(p, now)
+            return {"status": "skipped", "path": str(p),
+                    "backup": str(backup) if backup else "",
+                    "error": parse_err}
         if old == content:
             return {"status": "unchanged", "path": str(p), "backup": ""}
-        ts = time.strftime("%Y%m%d_%H%M%S",
-                           time.localtime(int(now if now is not None
-                                              else time.time())))
-        backup = p.with_name(p.name + ".bak_contract_" + ts)
-        try:
-            backup.write_bytes(p.read_bytes())
-        except OSError:
-            backup = p.with_name(p.name + f".bak_contract_{int(time.time())}")
-            try:
-                backup.write_bytes(p.read_bytes())
-            except OSError:
-                backup = None
+        backup = _backup_nfo(p, now)
     else:
+        content = build_nfo_xml(entry, meta)
         backup = None
     p.parent.mkdir(parents=True, exist_ok=True)
     # 非覆盖落盘：先写同目录临时文件再 os.replace（不删除旧备份）
