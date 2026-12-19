@@ -78,6 +78,7 @@ from .reconcile import (DEFAULT_FILENAME_FMT, apply_rename_plan,
                         inventory_has, plan_s0_to_sn_links, reconcile_diff,
                         reconcile_plan, reconcile_summary, rollback_manifest)
 from . import canonical
+from . import placeholder_guard
 
 
 # v1.13.0：当前持有链式事件注册的插件实例（热重载去重/防旧实例误摘新 handler）
@@ -317,6 +318,10 @@ class VarietyResourceManager(_PluginBase):
             if self.get_state():
                 self.run_once()
         self._register_chain_events()
+        try:
+            placeholder_guard.install()
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：安装占位刮削保护失败 {err}")
 
     def get_state(self) -> bool:
         # v1.5.3 入库根目录下沉到每资源：任一启用资源有入库目录
@@ -332,6 +337,10 @@ class VarietyResourceManager(_PluginBase):
             self._unregister_chain_events()
         except Exception as err:  # noqa: BLE001
             logger.warning(f"综艺资源管理器：注销整理链式事件失败 {err}")
+        try:
+            placeholder_guard.uninstall()
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：卸载占位刮削保护失败 {err}")
 
     # ---------- v1.13.0：本地编排契约 / 快照 / 单写者事件 ----------
     def _contracts_store(self) -> dict:
