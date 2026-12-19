@@ -751,14 +751,15 @@ class VarietyResourceManager(_PluginBase):
             if not info.collection and info.period is not None \
                     and info.extra_type and inventory_has(
                         inventory, info.period, info.part,
-                        info.extra_type):
+                        info.extra_type, season=res.get("season")):
                 stats["exists"] += 1
                 continue
             # v1.12.3：整期多视频包——描述已枚举的组件（含上/下/加更/还有加更）
             # 全部在库存时跳过整个资源；只缺部分组件则进入选集，仅下载缺失组件
             if info.collection and pack_components_all_present(
                     torrent.description or "", res["include"],
-                    res["exclude"], inventory):
+                    res["exclude"], inventory,
+                    season=res.get("season")):
                 stats["exists"] += 1
                 continue
             stats["matched"] += 1
@@ -871,7 +872,8 @@ class VarietyResourceManager(_PluginBase):
         if info.collection and pack_components_all_present(
                 torrent.description or "", res.get("include") or [],
                 res.get("exclude") or [],
-                self._cross_season_inventory(res, records)):
+                self._cross_season_inventory(res, records),
+                season=res.get("season")):
             record["status"] = "exists"
             records[key] = record
             self._emit("exists", res,
@@ -2313,7 +2315,8 @@ class VarietyResourceManager(_PluginBase):
         s0_files = (find_video_files(s0_dir) if s0_dir.exists() else [])
         plan = plan_s0_to_sn_links(s0_files, episodes, season,
                                    show=res.get("title") or "",
-                                   season_dir_fmt=self._season_dir_fmt)
+                                   season_dir_fmt=self._season_dir_fmt,
+                                   show_root=str(show_dir))
         return plan, ""
 
     def api_link_s0_preview(self, sub_id: str = "", key: str = "",

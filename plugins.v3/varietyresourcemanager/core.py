@@ -12,6 +12,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import tempfile
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -32,33 +34,71 @@ EXTRA_TYPES: list[tuple[str, list[str]]] = [
     ("特辑", ["特辑", "Special"]),
 ]
 
-_CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7,
-           "八": 8, "九": 9, "十": 10, "十一": 11, "十二": 12}
+_CN_DIGITS = "零一二三四五六七八九"
+_CN_DIGIT_VALUES = {c: i for i, c in enumerate(_CN_DIGITS)}
+_CN_DIGIT_VALUES.update({"〇": 0, "两": 2})
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+
+
+def _cn_to_int(text: str) -> Optional[int]:
+    """解析中文数字（零/〇/两、十/百/千，0-9999）。无法解析返回 None。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    total = 0
+    current = 0
+    seen = False
+    for ch in text:
+        if ch in _CN_DIGIT_VALUES:
+            current = _CN_DIGIT_VALUES[ch]
+            seen = True
+        elif ch in _CN_UNITS:
+            unit = _CN_UNITS[ch]
+            if current == 0:
+                current = 1
+            total += current * unit
+            current = 0
+            seen = True
+        else:
+            return None
+    if not seen:
+        return None
+    return total + current
 
 
 def _num(text: str) -> Optional[int]:
-    text = text.strip()
+    text = str(text).strip()
     if text.isdigit():
         return int(text)
-    return _CN_NUM.get(text)
-
-
-_CN_DIGITS = "零一二三四五六七八九"
+    return _cn_to_int(text)
 
 
 def cn_number(n: int) -> str:
-    """阿拉伯数字 → 中文数字（1-99），范围外原样返回。"""
+    """阿拉伯数字 → 中文数字（1-9999），范围外原样返回。"""
     try:
         n = int(n)
     except (TypeError, ValueError):
         return str(n)
-    if n <= 0 or n >= 100:
+    if n <= 0 or n >= 10000:
         return str(n)
-    if n < 10:
-        return _CN_DIGITS[n]
-    if n < 20:
-        return "十" + (_CN_DIGITS[n % 10] if n % 10 else "")
-    return _CN_DIGITS[n // 10] + "十" + (_CN_DIGITS[n % 10] if n % 10 else "")
+    units = ("", "十", "百", "千")
+    digits = str(n)
+    out: list[str] = []
+    zero_pending = False
+    for i, ch in enumerate(digits):
+        d = int(ch)
+        pos = len(digits) - i - 1
+        if d == 0:
+            zero_pending = True
+            continue
+        if zero_pending and out:
+            out.append("零")
+        zero_pending = False
+        if d == 1 and pos == 1 and not out:
+            out.append("十")
+        else:
+            out.append(_CN_DIGITS[d] + units[pos])
+    return "".join(out)
 
 
 def season_label(season) -> str:
@@ -84,10 +124,18 @@ class ExtraInfo:
     extra_type: Optional[str] = None    # 加更/还有加更/花絮/...
     types_found: list[str] = field(default_factory=list)
     collection: bool = False            # 合集/多类型打包，须逐文件拆分
+    period_unknown: bool = False        # 出现「第N期」但数字不可解析
+    season_unknown: bool = False        # 出现「第N季」但数字不可解析
+    ambiguous: bool = False             # 混合标注无法可靠映射
 
 
-_SEASON_RE = re.compile(r"第\s*([0-9一二三四五六七八九十]+)\s*季")
-_PERIOD_RE = re.compile(r"第\s*0*([0-9]+|[一二三四五六七八九十]+)\s*期\s*(上|下)?")
+_CN_NUM_CHARS = "0-9零〇一二三四五六七八九十百千两"
+_SEASON_RE = re.compile(r"第\s*([" + _CN_NUM_CHARS + r"]+)\s*季")
+_PERIOD_RE = re.compile(
+    r"第\s*0*([0-9]+|[" + _CN_NUM_CHARS.replace("0-9", "") + r"]+)"
+    r"\s*期\s*(上|下)?")
+_SEASON_TOKEN_RE = re.compile(r"第\s*([^\s第季]{1,12})\s*季")
+_PERIOD_TOKEN_RE = re.compile(r"第\s*([^\s第期]{1,12})\s*期")
 _SXX_RE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,3})")
 # 集号区间：E01-E10 / E01~E10 / E01至E10（整季打包的另一种写法）
 _EXX_RANGE_RE = re.compile(r"[Ee](\d{1,3})\s*[-~—至]\s*[Ee]?(\d{1,3})")
@@ -142,7 +190,7 @@ def _component_token(token: str) -> Optional[tuple[Optional[str], Optional[str]]
     if low in _TYPE_WORD_TO_CANON:
         return (None, _TYPE_WORD_TO_CANON[low])
     occ = _type_occurrences(text)
-    if len(occ) == 1:
+    if occ and len({c for _, _, c in occ}) == 1:
         return (None, occ[0][2])
     return None
 
@@ -174,6 +222,43 @@ def _parse_component_chunk(chunk: str) -> Optional[tuple[Optional[str], Optional
     return None
 
 
+_SEASON_HEAD_RE = re.compile(
+    r"^第\s*[" + _CN_NUM_CHARS + r"]+\s*季")
+_PERIOD_HEAD_RE = re.compile(
+    r"^第\s*[" + _CN_NUM_CHARS + r"]+\s*期\s*(上|下)?")
+
+
+def _extract_annotation_components(text: str) -> list[tuple]:
+    """从斜杠/加号/顿号分隔的打包标注里提取组件 (part, extra_type)。
+
+    仅在显式分隔列表（上/下/加更/还有加更）时拆成多个组件；同一段里
+    的「第1期上 加更」是单个组件（上 + 加更），不会被拆成两个。
+    """
+    out: list[tuple] = []
+    for seg in re.split(r"[/+＋、]+|\n", text or ""):
+        seg = _MULTI_VIDEO_RE.sub("", seg)
+        seg = re.sub(r"[（(]\s*[^（()）]*\s*[）)]", " ", seg)
+        seg = seg.strip(" \t\r\n【】[]()（）|:：,，.·-—_*#")
+        while True:
+            stripped = _SEASON_HEAD_RE.sub("", seg)
+            stripped = _PERIOD_HEAD_RE.sub("", stripped)
+            stripped = stripped.strip(" \t\r\n【】[]()（）|:：,，.·-—_*#")
+            if stripped == seg:
+                break
+            seg = stripped
+        if not seg:
+            continue
+        parsed = _parse_component_chunk(seg)
+        if parsed is not None:
+            out.append(parsed)
+    return out
+
+
+def _token_values(pattern: re.Pattern, text: str) -> list[Optional[int]]:
+    """返回文本里所有指定 token 解析后的数字；无 token 返回空列表。"""
+    return [_num(m.group(1)) for m in pattern.finditer(text or "")]
+
+
 def parse_description_components(description: str) -> dict:
     """从副标题解析整期包组件列表（v1.12.3）。
 
@@ -188,15 +273,20 @@ def parse_description_components(description: str) -> dict:
     sm = _SEASON_RE.search(text)
     if sm:
         season = _num(sm.group(1))
-    m = _PERIOD_RE.search(text)
+    click_m = _PERIOD_RE.search(text)
+    token_values = _token_values(_PERIOD_TOKEN_RE, text)
+    period_unknown = any(v is None for v in token_values)
     count_m = _VIDEO_COUNT_RE.search(text)
     expected = _num(count_m.group(1)) if count_m else None
-    if not m:
+    if not click_m:
         return {"period": None, "season": season, "count": expected,
-                "components": []}
-    period = _num(m.group(1))
-    first_part = m.group(2)
-    tail = text[m.end():]
+                "components": [], "period_unknown": period_unknown}
+    period = _num(click_m.group(1))
+    if period is None:
+        return {"period": None, "season": season, "count": expected,
+                "components": [], "period_unknown": True}
+    first_part = click_m.group(2)
+    tail = text[click_m.end():]
     # 「第9期 上/下/...」正则会把紧跟的「上」吃进 part；后面跟分隔符时
     # 它是独立组件，否则与后续类型合成同一组件（如「第1期上 加更」）
     standalone_part = first_part if re.match(
@@ -232,7 +322,7 @@ def parse_description_components(description: str) -> dict:
             seen.add(key)
             comps.append({"part": combine_part, "extra_type": None})
     return {"period": period, "season": season, "count": expected,
-            "components": comps}
+            "components": comps, "period_unknown": period_unknown}
 
 
 def component_label(period: Optional[int], part: Optional[str] = None,
@@ -263,14 +353,25 @@ def parse_extra(title: str, description: str = "") -> ExtraInfo:
     period_span: Optional[tuple[int, int]] = None
     period_text = ""
     periods: set[tuple[int, Optional[str]]] = set()
-    for text in (description or "", title or ""):
-        if info.season is None:
-            m = _SEASON_RE.search(text)
-            if m:
-                info.season = _num(m.group(1))
+    texts = [t for t in (description or "", title or "") if t]
+    found_period_token = False
+    found_season_token = False
+    for text in texts:
+        for tm in _SEASON_TOKEN_RE.finditer(text):
+            found_season_token = True
+            snum = _num(tm.group(1))
+            if snum is None:
+                info.season_unknown = True
+            elif info.season is None:
+                info.season = snum
+        for tm in _PERIOD_TOKEN_RE.finditer(text):
+            found_period_token = True
+            if _num(tm.group(1)) is None:
+                info.period_unknown = True
         for m in _PERIOD_RE.finditer(text):
             pnum = _num(m.group(1))
             if pnum is None:
+                info.period_unknown = True
                 continue
             periods.add((pnum, m.group(2)))
             if info.period is None:
@@ -278,11 +379,13 @@ def parse_extra(title: str, description: str = "") -> ExtraInfo:
                 info.part = m.group(2)
                 period_span = m.span()
                 period_text = text
-    if info.season is None:
+    if info.season is None and not found_season_token \
+            and not info.season_unknown:
         m = _SXX_RE.search(title or "")
         if m:
             info.season = int(m.group(1))
-    if info.period is None:
+    if info.period is None and not found_period_token \
+            and not info.period_unknown:
         # v1.9.2：文件名只有 SxxEyy、没有「第N期」时（如整包里的
         # 「[现在就出发 第四季 花絮特辑]…S04E09…mp4」），用集号当默认季期号
         m = _SXX_RE.search(title or "")
@@ -305,20 +408,46 @@ def parse_extra(title: str, description: str = "") -> ExtraInfo:
             info.extra_type = min(occurrences, key=_distance)[2]
     if info.extra_type is None:
         info.extra_type = info.types_found[0] if info.types_found else None
-    # 合集判定：多期号、打包标注含多个类型，或多集 SxxEyy 打包（v1.9.2），
-    # 或整期多视频包（v1.12.3：描述枚举上/下/加更/还有加更 且（N个视频））
-    distinct_types = {c for _, _, c in _type_occurrences(description or "")}
+    # 合集判定：所有判据都用 title+description 组合文本（title-only 也覆盖）：
+    # 多期号、打包标注含多个类型、多集 SxxEyy、整期多视频包/混合组件标注。
+    distinct_types = {c for _, _, c in _type_occurrences(haystack)}
     sxx_eps = {int(m.group(2)) for m in _SXX_RE.finditer(haystack)}
     desc_pack = parse_description_components(description or "")
     pack_components = desc_pack.get("components") or []
-    if len(periods) > 1 or (_BUNDLE_RE.search(description or "")
+    title_pack: dict = {}
+    if not pack_components and (title or ""):
+        title_pack = parse_description_components(title or "")
+        pack_components = title_pack.get("components") or []
+    structured_components = bool(desc_pack.get("components")
+                                 or title_pack.get("components"))
+    annotations = [_extract_annotation_components(t) for t in texts]
+    mixed_annotation = any(len(ann) > 1 for ann in annotations)
+    if not pack_components:
+        for ann in annotations:
+            if len(ann) > 1:
+                pack_components = [{"part": p, "extra_type": t}
+                                   for p, t in ann]
+                break
+    if len(periods) > 1 or (_BUNDLE_RE.search(haystack)
                             and len(distinct_types) > 1) \
             or len(sxx_eps) > 1 or _EXX_RANGE_RE.search(haystack) \
-            or _MULTI_VIDEO_RE.search(description or "") \
-            or len(pack_components) > 1:
+            or _MULTI_VIDEO_RE.search(haystack) \
+            or len(pack_components) > 1 or mixed_annotation:
         info.collection = True
-    # 整期多视频包不能猜成单个 part/type（描述已枚举多个组件时清空混合猜测）
-    if info.collection and len(pack_components) > 1:
+    # 含混合标注但无法可靠拆出组件，或期/季号 token 不可解析 → ambiguous，
+    # 绝不退化成单一 part/type 候选去下载整包。
+    count_m = _VIDEO_COUNT_RE.search(haystack)
+    expected_count = _num(count_m.group(1)) if count_m else None
+    count_conflict = (expected_count is not None and bool(pack_components)
+                      and expected_count != len(pack_components))
+    if (mixed_annotation and (len(pack_components) <= 1
+                              or info.period is None
+                              or not structured_components)) \
+            or count_conflict or info.period_unknown or info.season_unknown:
+        info.ambiguous = True
+        info.collection = True
+    if info.collection and (len(pack_components) > 1 or mixed_annotation
+                            or info.ambiguous):
         info.part = None
         info.extra_type = None
     return info
@@ -384,12 +513,20 @@ def match_tmdb_special(episodes: Iterable[TmdbEpisode],
     return hits[0] if len(hits) == 1 else None
 
 
+_MAIN_PART_RE = re.compile(r"(?:^|[.\s_\-\[（(])part\s*\d+(?:$|[.\s_\]）)])",
+                           re.I)
+
+
 def _pack_video_entries(files: Iterable[tuple[int, str]]) -> list[dict]:
     entries = []
     for file_id, name in files or []:
         if Path(name).suffix.lower() not in VIDEO_EXTS:
             continue
         base = parse_extra(Path(name).name, "")
+        # 正片分段副本（Part1/Part2）不属于衍生组件，不参与整包组件映射
+        if _MAIN_PART_RE.search(Path(name).name) and not base.extra_type \
+                and base.part not in ("上", "下") and not base.collection:
+            continue
         entry = {"id": file_id, "name": name, "info": base,
                  "explicit": bool(base.extra_type or base.part)}
         entries.append(entry)
@@ -413,24 +550,55 @@ def resolve_pack_components(files: Iterable[tuple[int, str]],
     """
     entries = _pack_video_entries(files)
     desc = parse_description_components(description or "")
+    if not desc.get("components") and (title or ""):
+        title_desc = parse_description_components(title or "")
+        if title_desc.get("components"):
+            desc = title_desc
     comps = desc.get("components") or []
     expected = desc.get("count")
     describe_period = desc.get("period")
+    desc_season = desc.get("season")
+    parsed_extra = parse_extra(title or "", description or "")
+    if not comps and (title or ""):
+        for text in (description or "", title or ""):
+            ann = _extract_annotation_components(text)
+            if len(ann) > 1:
+                comps = [{"part": p, "extra_type": t} for p, t in ann]
+                if describe_period is None:
+                    describe_period = parsed_extra.period
+                if desc_season is None:
+                    desc_season = parsed_extra.season
+                count_m = _VIDEO_COUNT_RE.search(text)
+                if count_m and expected is None:
+                    expected = _num(count_m.group(1))
+                break
     if season is None:
-        season = parse_extra(title or "", description or "").season
+        season = parsed_extra.season
     mapped: dict = {}
+    ambiguous = bool(desc.get("period_unknown") or parsed_extra.ambiguous
+                     or parsed_extra.period_unknown
+                     or parsed_extra.season_unknown)
     explicit = [e for e in entries if e["explicit"]]
     plain = [e for e in entries if not e["explicit"]]
+    explicit_keys: list[tuple] = []
     for e in explicit:
         info = e["info"]
         period = info.period if info.period is not None else describe_period
+        key = (period, info.part or None, info.extra_type or None)
+        explicit_keys.append(key)
         mapped[e["id"]] = {
             "period": period, "part": info.part,
             "extra_type": info.extra_type,
             "season": info.season if info.season is not None else season,
             "source": "filename", "name": e["name"],
         }
-    ambiguous = False
+    if len(set(explicit_keys)) != len(explicit_keys):
+        ambiguous = True  # 显式文件映射到重复组件
+    desc_keys = set()
+    if describe_period is not None:
+        for c in comps:
+            desc_keys.add((describe_period, c.get("part") or None,
+                           c.get("extra_type") or None))
     ordered_ok = False
     if plain and comps and len(comps) == len(plain):
         if expected is None or expected == len(entries):
@@ -443,39 +611,58 @@ def resolve_pack_components(files: Iterable[tuple[int, str]],
                     consistent = False
                     break
             if consistent:
+                plain_keys = []
                 for e, comp in zip(plain, comps):
                     info = e["info"]
-                    mapped[e["id"]] = {
-                        "period": (info.period if info.period is not None
-                                   else describe_period),
-                        "part": comp.get("part"),
-                        "extra_type": comp.get("extra_type"),
-                        "season": (info.season if info.season is not None
-                                   else (desc.get("season")
-                                         if desc.get("season") is not None
-                                         else season)),
-                        "source": "description", "name": e["name"],
-                    }
-                ordered_ok = True
+                    plain_keys.append((
+                        info.period if info.period is not None
+                        else describe_period,
+                        comp.get("part") or None,
+                        comp.get("extra_type") or None))
+                if len(set(plain_keys)) != len(plain_keys) \
+                        or set(plain_keys) & set(explicit_keys):
+                    ambiguous = True  # 与显式组件撞车
+                else:
+                    for e, comp in zip(plain, comps):
+                        info = e["info"]
+                        mapped[e["id"]] = {
+                            "period": (info.period if info.period is not None
+                                       else describe_period),
+                            "part": comp.get("part"),
+                            "extra_type": comp.get("extra_type"),
+                            "season": (info.season if info.season is not None
+                                       else (desc_season
+                                             if desc_season is not None
+                                             else season)),
+                            "source": "description", "name": e["name"],
+                        }
+                    ordered_ok = True
     if plain and not ordered_ok:
-        # 包内存在无语义文件却无法按描述可靠映射：没有显式组件时整体不安全
-        if not explicit and (comps or expected is not None):
+        # 存在未能可靠映射的 plain：无论是否有显式文件都 ambiguous，
+        # 绝不因 explicit 非空而静默漏下描述里缺失的组件。
+        ambiguous = True
+    # 数量冲突无论是否混合显式文件都不能绕过
+    if expected is not None and expected != len(entries):
+        ambiguous = True
+    if expected is not None and comps and len(comps) != expected:
+        ambiguous = True
+    # 描述枚举组件必须都被已映射文件覆盖
+    if comps and describe_period is not None:
+        mapped_keys = {(c.get("period"), c.get("part") or None,
+                        c.get("extra_type") or None)
+                       for c in mapped.values()}
+        if not desc_keys.issubset(mapped_keys):
             ambiguous = True
-    if expected is not None and expected != len(entries) and not explicit:
-        ambiguous = True
-    # 描述称 N 个视频，但与枚举组件数不符时也不能自动顺序猜
-    if expected is not None and comps and len(comps) != expected \
-            and not explicit:
-        ambiguous = True
     unmapped = [e["id"] for e in entries if e["id"] not in mapped]
     return {"components": mapped, "ambiguous": ambiguous,
             "description_period": describe_period,
-            "description_season": desc.get("season"),
+            "description_season": desc_season,
             "count": expected, "unmapped": unmapped}
 
 
 def _inventory_has(inv: Optional[dict], period: Optional[int],
-                   part: Optional[str], kind: Optional[str]) -> bool:
+                   part: Optional[str], kind: Optional[str],
+                   season: Optional[int] = None) -> bool:
     """与 reconcile.inventory_has 同口径（core 不反向依赖 reconcile）。"""
     if not inv or period is None:
         return False
@@ -489,17 +676,24 @@ def _inventory_has(inv: Optional[dict], period: Optional[int],
             continue
         if kind is not None and item.get("kind") != kind:
             continue
+        if season is not None:
+            item_season = item.get("content_season")
+            if item_season is None and item.get("season") not in (None, 0):
+                item_season = item.get("season")
+            if item_season != season:
+                continue
         return True
     return False
 
 
 def pack_components_all_present(description: str, include: Iterable[str],
                                 exclude: Iterable[str],
-                                inventory: Optional[dict]) -> bool:
+                                inventory: Optional[dict],
+                                season: Optional[int] = None) -> bool:
     """整包描述枚举的（符合资源规则的）组件是否在库存中全部已存在。
 
     描述组件数须完整（若有「N个视频」计数须与枚举数一致）；库存为空/
-    无相关组件都返回 False（不凭猜测跳过）。
+    无相关组件都返回 False（不凭猜测跳过）。season 为内容季语义。
     """
     parsed = parse_description_components(description or "")
     comps = parsed.get("components") or []
@@ -516,8 +710,8 @@ def pack_components_all_present(description: str, include: Iterable[str],
     if not relevant:
         return False
     return all(_inventory_has(
-        inventory, period, c.get("part"), component_kind(c.get("extra_type")))
-        for c in relevant)
+        inventory, period, c.get("part"), component_kind(c.get("extra_type")),
+        season=season) for c in relevant)
 
 
 def _match_component_to_special(specials: Iterable[TmdbEpisode],
@@ -579,8 +773,11 @@ def select_pack_files(files: Iterable[tuple[int, str]],
             period = comp.get("period")
             part = comp.get("part")
             extra_type = comp.get("extra_type")
+            item_season = (comp.get("season") if comp.get("season")
+                           is not None else season)
             if inventory and period is not None and _inventory_has(
-                    inventory, period, part, component_kind(extra_type)):
+                    inventory, period, part, component_kind(extra_type),
+                    season=item_season):
                 continue
             ep = _match_component_to_special(specials, comp, season)
             if ep is None:
@@ -598,13 +795,29 @@ def select_pack_files(files: Iterable[tuple[int, str]],
 _ILLEGAL = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
-def safe_name(name: str) -> str:
-    """清洗路径片段（M8）：非法字符、..、首尾点/空格、超长名。"""
+def _truncate_utf8(text: str, limit: int) -> str:
+    """按 UTF-8 字节预算截断，绝不切半个多字节字符。"""
+    data = str(text or "").encode("utf-8")
+    if len(data) <= limit:
+        return str(text or "")
+    return data[:max(0, limit)].decode("utf-8", errors="ignore")
+
+
+def fit_filename(base: str, ext: str = "", max_bytes: int = 255) -> str:
+    """把 basename（不含扩展名）按 UTF-8 字节预算裁到 NAME_MAX 内并保留扩展名。"""
+    ext = ext if re.fullmatch(r"\.[A-Za-z0-9]{1,12}", ext or "") else ""
+    budget = max(1, int(max_bytes) - len(ext.encode("utf-8")))
+    stem = _truncate_utf8(str(base or ""), budget).strip(" .")
+    return (stem or "unknown") + ext
+
+
+def safe_name(name: str, max_bytes: int = 180) -> str:
+    """清洗路径片段（M8）：非法字符、..、首尾点/空格、按 UTF-8 字节超长。"""
     cleaned = _ILLEGAL.sub(" ", str(name or ""))
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     while ".." in cleaned:
         cleaned = cleaned.replace("..", " ")
-    cleaned = cleaned.strip(" .")[:180].strip(" .")
+    cleaned = _truncate_utf8(cleaned, max_bytes).strip(" .")
     return cleaned or "unknown"
 
 
@@ -633,8 +846,9 @@ def build_target_path(library_root: str, show: str, year: str,
     show_dir = f"{safe_name(show)} ({year})" if year else safe_name(show)
     season_dir = safe_season_dir(season_dir_fmt, season)
     ext = ext if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", ext or "") else ""
-    fname = (f"{safe_name(show)} - S{season:02d}E{episode:02d} - "
-             f"{safe_name(ep_title)}{ext}")
+    stem = (f"{safe_name(show)} - S{season:02d}E{episode:02d} - "
+            f"{safe_name(ep_title)}")
+    fname = fit_filename(stem, ext)
     return Path(library_root) / show_dir / season_dir / fname
 
 
@@ -647,19 +861,41 @@ def is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _same_content(a: Path, b: Path, chunk: int = 1024 * 1024) -> bool:
+    """同大小不同 inode 文件逐块内容比对。"""
+    try:
+        if a.stat().st_size != b.stat().st_size:
+            return False
+        with a.open("rb") as fa, b.open("rb") as fb:
+            while True:
+                ba = fa.read(chunk)
+                bb = fb.read(chunk)
+                if ba != bb:
+                    return False
+                if not ba:
+                    return True
+    except OSError:
+        return False
+
+
 def hardlink(src: Path, dst: Path) -> str:
     """硬链接；仅 EXDEV 回退原子复制（H2/M7）。返回 link/copy/exists。
 
-    目标已存在时校验同 inode 或同大小才算 exists，否则抛错（错文件/
-    半成品不冒充已入库）；复制先写临时名再 rename，中途失败不留残文件。
+    目标已存在时：同 inode（samefile）→ exists；同大小不同 inode 逐块
+    比对内容，相同 → exists（不覆盖），不同 → FileExistsError；悬空
+    symlink 视作占用拒绝覆盖。复制用唯一临时名 + 硬链接非覆盖发布，
+    并发下绝不覆盖已出现的目标，失败清理临时文件。
     """
+    src, dst = Path(src), Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() or dst.is_symlink():
         try:
-            if dst.is_file() and src.is_file() and (
-                    os.path.samefile(src, dst)
-                    or dst.stat().st_size == src.stat().st_size):
-                return "exists"
+            if dst.is_file() and src.is_file():
+                if os.path.samefile(src, dst):
+                    return "exists"
+                if dst.stat().st_size == src.stat().st_size \
+                        and _same_content(src, dst):
+                    return "exists"
         except OSError:
             pass
         raise FileExistsError(f"目标已存在且内容不一致：{dst}")
@@ -669,13 +905,36 @@ def hardlink(src: Path, dst: Path) -> str:
     except OSError as err:
         if err.errno != errno.EXDEV:
             raise
-    tmp = dst.with_name(dst.name + f".tmp{os.getpid()}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.",
+                                    suffix=".tmp", dir=str(dst.parent))
+    os.close(fd)
+    tmp = Path(tmp_name)
     try:
         shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
-    except BaseException:
+        # 非覆盖发布：同目录同一文件系统，硬链接原子且 EEXIST 不覆盖
+        try:
+            os.link(tmp, dst)
+        except FileExistsError:
+            raise
+        except OSError as link_err:
+            # 极少数文件系统不支持同目录硬链接：退到 O_CREAT|O_EXCL 独占创建
+            if link_err.errno not in (errno.EXDEV, errno.EPERM,
+                                      errno.EOPNOTSUPP, errno.ENOSYS):
+                raise
+            fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o666)
+            try:
+                with os.fdopen(fd, "wb") as out, tmp.open("rb") as inp:
+                    shutil.copyfileobj(inp, out)
+                shutil.copystat(tmp, dst)
+            except BaseException:
+                try:
+                    os.unlink(dst)
+                except OSError:
+                    pass
+                raise
+    finally:
         tmp.unlink(missing_ok=True)
-        raise
     return "copy"
 
 
@@ -737,8 +996,22 @@ def format_size_text(size) -> str:
     return ""
 
 
+_KW_SAFE_RE = re.compile(r"^[0-9A-Za-z_]+$")
+
+
 def _kw_safe(key: str) -> str:
-    return re.sub(r"[^0-9A-Za-z_]+", "_", str(key or "")).strip("_") or "x"
+    """配置表单/快照字段里的 key 片段：安全旧名不变，危险/空 key 加摘要。
+
+    旧实现只保留 ASCII 会把「中文」「符号」「空」全部折叠成 x 导致
+    多资源同名互相改写；现在仅纯 [0-9A-Za-z_]+ 保留旧名（sub35/tmdb9），
+    其余追加 key 的 sha1 短摘要，确定性且不碰撞。
+    """
+    raw = str(key or "")
+    if raw and _KW_SAFE_RE.fullmatch(raw):
+        return raw
+    base = re.sub(r"[^0-9A-Za-z_]+", "_", raw).strip("_") or "x"
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
+    return f"{base}_{digest}"
 
 
 def kw_form_field(key: str, field: str) -> str:
@@ -1104,13 +1377,16 @@ def resource_stats(resource: dict, records: Iterable[dict],
     organized = sum(1 for r in mine if r.get("status") == "organized"
                     and not r.get("collection"))
     downloading = sum(1 for r in mine if r.get("status") == "downloading")
-    pending = sum(1 for r in mine if str(r.get("status") or "").startswith("pending"))
+    # collection 父记录只作容器：不把父 pending_downloaded 与已入库子记录重复计入
+    pending = sum(1 for r in mine if not r.get("collection")
+                  and str(r.get("status") or "").startswith("pending"))
     failed = sum(1 for r in mine if r.get("status") in
                  ("download_failed", "torrent_missing"))
     # 已下载 = 已入库 + 已下完待确认/待入库（progress>=1 或 pending_downloaded）
     downloaded = organized + sum(
-        1 for r in mine if r.get("status") == "pending_downloaded"
-        or (r.get("status") == "matched_manual" and r.get("hash")))
+        1 for r in mine if not r.get("collection")
+        and (r.get("status") == "pending_downloaded"
+             or (r.get("status") == "matched_manual" and r.get("hash"))))
     discovered_eps = {r["s0_episode"] for r in mine if r.get("s0_episode")}
     # M10：s0_total=0 是已知为零，与未知（None）区分；进度钳制 100
     total = s0_total if s0_total is not None else max(len(discovered_eps),
@@ -1248,11 +1524,43 @@ def candidate_score(seeders, size, title: str) -> tuple:
     return (seeders, resolution, size)
 
 
+_NUMERIC_HOST_RE = re.compile(
+    r"^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}$", re.I)
+
+
+def _ip_is_unsafe(ip) -> bool:
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None and _ip_is_unsafe(mapped):
+        return True
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+                or not ip.is_global)
+
+
+def _host_ip_literal(host: str):
+    """解析规范/非规范数字 IP；域名返回 None；非法数字形式返回 False。"""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    if _NUMERIC_HOST_RE.fullmatch(host or ""):
+        try:
+            normalized = socket.inet_ntoa(socket.inet_aton(host))
+        except OSError:
+            return False
+        ip = ipaddress.ip_address(normalized)
+        # 拒绝 0x/八进制/短写/单整数等非规范数字绕过
+        return ip if str(ip) == host else False
+    return None
+
+
 def check_torrent_url(url: str, site_domain: str = "") -> bool:
     """种子文件拉取 URL 校验（H6 SSRF/cookie 外泄面）。
 
-    仅 http/https；拒绝内网/回环/链路本地 IP 与 localhost；
-    已知站点域名时 host 须同后缀。
+    仅 http/https；剥离尾点并小写；拒绝 localhost/内网/回环/链路本地/
+    reserved/unspecified 及非规范数字 IPv4（127.1/2130706433/0x7f.../
+    0177...）；域名解析结果也逐个检查拒绝内网地址；已知站点域名时
+    host 须同后缀。
     """
     try:
         parsed = urllib.parse.urlparse(url or "")
@@ -1260,20 +1568,37 @@ def check_torrent_url(url: str, site_domain: str = "") -> bool:
         return False
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
-    host = parsed.hostname.lower()
-    if host == "localhost" or host.endswith(".local"):
+    host = parsed.hostname.lower().rstrip(".")
+    if not host:
         return False
-    try:
-        ip = ipaddress.ip_address(host)
-        if (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+    if host == "localhost" or host.endswith(".localhost") \
+            or host.endswith(".local"):
+        return False
+    ip = _host_ip_literal(host)
+    if ip is False:
+        return False
+    if ip is not None:
+        if _ip_is_unsafe(ip):
             return False
-    except ValueError:
-        pass  # 域名形式，继续后缀校验
+    else:
+        # 域名解析结果全部须为公网地址；解析失败不阻断正常域名
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            infos = []
+        for info in infos:
+            try:
+                addr = str(info[4][0]).split("%")[0]
+                rip = ipaddress.ip_address(addr)
+            except (ValueError, IndexError, TypeError):
+                continue
+            if _ip_is_unsafe(rip):
+                return False
     domain = (site_domain or "").strip().lower()
     if domain:
         domain = urllib.parse.urlparse(
             domain if "://" in domain else f"//{domain}").hostname or domain
+        domain = domain.rstrip(".")
         if host != domain and not host.endswith("." + domain):
             return False
     return True

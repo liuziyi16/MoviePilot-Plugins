@@ -196,9 +196,14 @@ def test_kw_form_field_naming():
     assert kw_form_field("sub35", "include") == "kw_inc_sub35"
     assert kw_form_field("sub35", "exclude") == "kw_exc_sub35"
     assert kw_form_field("tmdb231620", "include") == "kw_inc_tmdb231620"
-    # 非 ASCII/特殊字符归一化，避免表单字段名非法
-    assert kw_form_field("custom_现在就出发", "include") == "kw_inc_custom"
-    assert kw_form_field("", "include") == "kw_inc_x"
+    # 非 ASCII/特殊字符/空 key 加摘要避免与 safe key 碰撞
+    cn = kw_form_field("custom_现在就出发", "include")
+    assert cn.startswith("kw_inc_custom_") and cn != "kw_inc_custom"
+    assert kw_form_field("custom_符号!@#", "include") != cn
+    assert kw_form_field("", "include").startswith("kw_inc_x_")
+    assert kw_form_field("sub35", "include") == "kw_inc_sub35"
+    # 无中文/符号的旧安全 key 保持不变
+    assert kw_form_field("tmdb231620", "include") == "kw_inc_tmdb231620"
 
 
 def _res(include=None, exclude=None):

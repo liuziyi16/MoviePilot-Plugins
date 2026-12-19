@@ -14,11 +14,13 @@ from typing import Iterable, Optional
 
 try:  # 作为包内模块导入（宿主）
     from .core import (EXTRA_TYPES, VIDEO_EXTS, TmdbEpisode, _PERIOD_RE,
-                       _SEASON_RE, _SXX_RE, _num, find_video_files,
+                       _PERIOD_TOKEN_RE, _SEASON_RE, _SEASON_TOKEN_RE,
+                       _SXX_RE, _num, find_video_files, fit_filename,
                        parse_extra, safe_name, safe_season_dir)
 except ImportError:  # 单测：插件目录直接进 sys.path
     from core import (EXTRA_TYPES, VIDEO_EXTS, TmdbEpisode, _PERIOD_RE,  # type: ignore
-                      _SEASON_RE, _SXX_RE, _num, find_video_files,
+                      _PERIOD_TOKEN_RE, _SEASON_RE, _SEASON_TOKEN_RE,
+                      _SXX_RE, _num, find_video_files, fit_filename,
                       parse_extra, safe_name, safe_season_dir)
 
 KIND_MAIN = "正片"
@@ -30,9 +32,8 @@ BUNDLE_EXTS = set(VIDEO_EXTS) | {
     ".srt", ".ass", ".ssa", ".sup", ".vtt", ".idx", ".sub",
 }
 
-_JI_RE = re.compile(r"第\s*0*([0-9]+|[一二三四五六七八九十]+)\s*集\s*(上|下)?")
-_CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7,
-           "八": 8, "九": 9, "十": 10, "十一": 11, "十二": 12}
+_JI_RE = re.compile(
+    r"第\s*0*([0-9]+|[零〇一二三四五六七八九十百千两]+)\s*集\s*(上|下)?")
 
 
 # ---------- 1. 类型分类 ----------
@@ -66,18 +67,33 @@ def parse_local_filename(path_or_name) -> dict:
     ep_title = rest.strip(" -–—._")
     period = None
     part = None
+    period_unknown = False
     pm = _PERIOD_RE.search(ep_title)
     if pm:
         period = _num(pm.group(1))
         part = pm.group(2)
+        if period is None:
+            period_unknown = True
     else:
         jm = _JI_RE.search(ep_title)
         if jm:
             period = _num(jm.group(1))
             part = jm.group(2)
-    if period is None and episode is not None and season is not None \
-            and season > 0:
+            if period is None:
+                period_unknown = True
+        elif _PERIOD_TOKEN_RE.search(ep_title):
+            period_unknown = True
+    if period is None and not period_unknown and episode is not None \
+            and season is not None and season > 0:
         period = episode
+    content_season = None
+    sm = _SEASON_RE.search(ep_title)
+    if sm:
+        content_season = _num(sm.group(1))
+    elif not _SEASON_TOKEN_RE.search(ep_title) \
+            and season is not None and season > 0:
+        # 主季文件名没有「第N季」时用 Sxx 非 0 季号；S00 不能把 0 当内容季
+        content_season = season
     if ep_title:
         kind = classify_kind(ep_title)
     else:
@@ -85,7 +101,8 @@ def parse_local_filename(path_or_name) -> dict:
     return {"name": name, "stem": stem, "suffix": suffix,
             "season": season, "episode": episode,
             "period": period, "part": part, "kind": kind,
-            "title": ep_title}
+            "title": ep_title, "content_season": content_season,
+            "period_unknown": period_unknown}
 
 
 def _show_prefix(stem: str) -> str:
@@ -179,7 +196,8 @@ def _format_base(fmt: str, show: str, season: int, episode: int,
         template = DEFAULT_FILENAME_FMT
         base = template.format(**values)
     base = base.replace("/", " ").replace("\\", " ").strip(" .-_")
-    return re.sub(r"\s+", " ", base)
+    base = re.sub(r"\s+", " ", base)
+    return fit_filename(base, "")
 
 
 # ---------- 4. 捆绑改名（同一 base 的 mkv + nfo + jpg + strm） ----------
@@ -204,8 +222,8 @@ def bundle_members(src) -> list[str]:
 def plan_rename_actions(src, new_base: str) -> list[dict]:
     """把 src 同 base 的捆绑文件一起改名到 new_base（不动目录/不覆盖）。"""
     parent = Path(str(src)).parent
-    return [{"src": m, "dst": str(parent / (new_base + Path(m).suffix))}
-            for m in bundle_members(src)]
+    return [{"src": m, "dst": str(parent / fit_filename(
+        new_base, Path(m).suffix))} for m in bundle_members(src)]
 
 
 # ---------- 5. 集号校对计划 ----------
@@ -230,17 +248,21 @@ def reconcile_plan(files: Iterable, tmdb_map: Iterable[dict],
         entry = {"src": src, "current_episode": lf["episode"],
                  "suggested_episode": None, "suggested_base": None,
                  "title": "", "reason": "", "status": "unknown",
-                 "actions": []}
+                 "actions": [], "season": None}
         entries.append(entry)
         if lf["episode"] is None or lf["season"] is None:
             entry["reason"] = "文件名缺 SxxEyy，无法定位"
             continue
+        eff_season = lf["season"] if season is None else int(season)
+        entry["season"] = eff_season
         if lf["period"] is None or not lf["kind"]:
-            entry["reason"] = "文件名无法解析期号/类型"
+            entry["reason"] = ("文件名无法解析期号/类型"
+                               if not lf.get("period_unknown")
+                               else "文件名期号不可解析")
             continue
         target = lookup_episode(
             tmdb_map, lf["period"], lf["part"], lf["kind"],
-            season=lf["season"] if season is None else season)
+            season=eff_season)
         if target is None:
             entry["reason"] = (f"TMDB 无对应: 第{lf['period']}期"
                                f"{lf['part'] or ''}{lf['kind']}")
@@ -248,21 +270,28 @@ def reconcile_plan(files: Iterable, tmdb_map: Iterable[dict],
         entry["title"] = target["name"]
         entry["suggested_episode"] = target["episode_number"]
         show = _show_prefix(lf["stem"])
-        base = _format_base(filename_fmt, show, lf["season"],
+        base = _format_base(filename_fmt, show, eff_season,
                             target["episode_number"], target["name"])
         entry["suggested_base"] = base
-        if target["episode_number"] == lf["episode"]:
+        season_changed = eff_season != lf["season"]
+        if target["episode_number"] == lf["episode"] and not season_changed:
             entry["status"] = "ok"
             entry["reason"] = ("已对齐" if lf["title"] == target["name"]
                                else "集号已对齐，标题不同（不改名）")
             continue
         entry["status"] = "rename"
         entry["reason"] = (f"S{lf['season']:02d}E{lf['episode']:02d} → "
-                           f"S{lf['season']:02d}E{target['episode_number']:02d}"
+                           f"S{eff_season:02d}E{target['episode_number']:02d}"
                            f"（{lf['title']}）")
         entry["actions"] = plan_rename_actions(src, base)
     _mark_conflicts(entries)
     return entries
+
+
+def _occupied(path) -> bool:
+    """目标是否被占用（含悬空 symlink，避免 os.rename/link 覆盖）。"""
+    p = Path(path)
+    return p.exists() or p.is_symlink()
 
 
 def _mark_conflicts(entries: list[dict]) -> None:
@@ -284,7 +313,7 @@ def _mark_conflicts(entries: list[dict]) -> None:
                 e["status"] = "conflict"
                 e["reason"] = f"多个文件映射到同一目标：{Path(dst).name}"
                 break
-            if Path(dst).exists() and dst not in src_set:
+            if _occupied(dst) and dst not in src_set:
                 e["status"] = "conflict"
                 e["reason"] = f"目标已存在：{Path(dst).name}"
                 break
@@ -319,7 +348,7 @@ def apply_rename_plan(plan: Iterable[dict], now: Optional[int] = None) -> dict:
         return result
     src_set = {a["src"] for a in actions}
     blocked = [a for a in actions
-               if Path(a["dst"]).exists() and a["dst"] not in src_set]
+               if _occupied(a["dst"]) and a["dst"] not in src_set]
     if blocked:
         result["failed"] = [{"action": a, "error": "目标已存在"}
                             for a in blocked]
@@ -328,37 +357,58 @@ def apply_rename_plan(plan: Iterable[dict], now: Optional[int] = None) -> dict:
         return result
     moved: list[tuple[dict, Path]] = []
     pending_actions = list(actions)
+    current: Optional[dict] = None
     try:
-        for a in actions:
-            pending_actions.remove(a)
+        for idx, a in enumerate(actions):
+            current = a
             src = Path(a["src"])
-            tmp = src.with_name(f".vrmtmp{os.getpid()}_{src.name}")
+            tmp = src.with_name(
+                f".vrmtmp{os.getpid()}_{time.monotonic_ns()}_{idx}_{src.name}")
+            while tmp.exists() or tmp.is_symlink():
+                tmp = src.with_name(
+                    f".vrmtmp{os.getpid()}_{time.monotonic_ns()}_{idx}_"
+                    f"{src.name}")
             os.rename(src, tmp)
             moved.append((a, tmp))
+            pending_actions.remove(a)  # 仅成功后才从 pending 移除
+            current = None
     except OSError as err:
-        for a, tmp in reversed(moved):
+        failed = []
+        rollback_failed: set[int] = set()
+        for a2, tmp in reversed(moved):
             try:
-                os.rename(tmp, a["src"])
-            except OSError:
-                pass
-        result["failed"] = [{"action": a, "error": str(err)}
-                           for a, _ in moved]
-        result["failed"].extend({"action": a, "error": str(err)}
-                                for a in pending_actions)
+                os.rename(tmp, a2["src"])
+            except OSError as rb_err:
+                rollback_failed.add(id(a2))
+                failed.append({"action": a2,
+                               "error": f"回滚失败: {rb_err}"})
+        for a2, _ in moved:
+            if id(a2) not in rollback_failed:
+                failed.append({"action": a2, "error": str(err)})
+        # 当前失败动作与尚未执行的后续动作都保留在 failed
+        for a2 in pending_actions:
+            failed.append({"action": a2, "error": str(err)})
+        result["failed"] = failed
         result["actions"] = []
         result["rollback"] = build_rollback_manifest([], now)
         return result
     done = []
     for a, tmp in moved:
         try:
-            os.rename(tmp, a["dst"])
+            # 非覆盖发布：同目录硬链接原子落位，EEXIST 绝不覆盖后出现的目标
+            os.link(tmp, a["dst"])
             done.append(a)
-        except OSError as err:
-            result["failed"].append({"action": a, "error": str(err)})
             try:
-                os.rename(tmp, a["src"])
+                tmp.unlink()
             except OSError:
                 pass
+        except OSError as err:
+            msg = str(err)
+            try:
+                os.rename(tmp, a["src"])
+            except OSError as rb_err:
+                msg += f"；回滚失败: {rb_err}"
+            result["failed"].append({"action": a, "error": msg})
     result["done"] = done
     result["actions"] = done
     result["rollback"] = build_rollback_manifest(done, now)
@@ -379,7 +429,7 @@ def rollback_manifest(manifest: dict) -> dict:
     restored, skipped = [], []
     for item in manifest.get("rollback") or []:
         src, dst = Path(item["src"]), Path(item["dst"])
-        if not src.exists() or dst.exists():
+        if not _occupied(src) or _occupied(dst):
             skipped.append({"src": str(src), "dst": str(dst)})
             continue
         try:
@@ -392,15 +442,29 @@ def rollback_manifest(manifest: dict) -> dict:
 
 
 # ---------- 7. S0 → Season N 跨季硬链接计划 ----------
+def _derive_show_root(src: Path, show_root: Optional[str],
+                      season_dir_fmt: str) -> Path:
+    """确定 show 根目录：优先显式传入，其次向上找 Season 0 的父目录。"""
+    if show_root:
+        return Path(str(show_root))
+    s0_name = safe_season_dir(season_dir_fmt, 0)
+    for parent in src.parents:
+        if parent.name == s0_name:
+            return parent.parent
+    return src.parent.parent
+
+
 def plan_s0_to_sn_links(s0_files: Iterable, tmdb_map: Iterable[dict],
                         season: int,
                         show: str = "",
-                        season_dir_fmt: str = "Season {season}") -> list[dict]:
+                        season_dir_fmt: str = "Season {season}",
+                        show_root: Optional[str] = None) -> list[dict]:
     """Season 0 文件按 (期号,上下,类型) 映射到 Season N 官方集号。
 
     例：Season 0/<剧> - S00E138 - 第4季 第1期加更.mkv
         → Season 4/<剧> - S04E03 - 第1期加更.mkv（只创建，不覆盖）。
     tmdb_map 是目标季（Season N）的 build_tmdb_episode_map 结果。
+    支持 Season 0 下嵌套子目录：show_root 可由调用方传入或向上推导。
     返回项: {src, dst, season, episode, period, part, kind, status, reason}
     status: ok（待创建）/ skip（目标已存在/本次已占位）/ unknown。
     """
@@ -431,10 +495,11 @@ def plan_s0_to_sn_links(s0_files: Iterable, tmdb_map: Iterable[dict],
         ep_title = safe_name(target["name"])
         base = (f"{name_prefix} - S{int(season):02d}E{episode:02d} - {ep_title}"
                 if name_prefix else f"S{int(season):02d}E{episode:02d} - {ep_title}")
-        dst = (src.parent.parent / safe_season_dir(season_dir_fmt, int(season))
-               / (base + src.suffix))
+        root = _derive_show_root(src, show_root, season_dir_fmt)
+        dst = (root / safe_season_dir(season_dir_fmt, int(season))
+               / fit_filename(base, src.suffix))
         item["dst"] = str(dst)
-        if dst.exists() or str(dst) in taken:
+        if _occupied(dst) or str(dst) in taken:
             item["status"] = "skip"
             item["reason"] = "目标已存在"
         else:
@@ -446,9 +511,12 @@ def plan_s0_to_sn_links(s0_files: Iterable, tmdb_map: Iterable[dict],
 
 # ---------- 8. 跨季去重清单 ----------
 def cross_season_inventory(files: Iterable) -> dict:
-    """扫描已有媒体文件名，汇总「已有 期号/上下/类型」供下载前跨季去重。
+    """扫描已有媒体文件名，汇总「内容季 + 期号/上下/类型」供下载前跨季去重。
 
-    返回 {"items": [{period, part, kind, season, episode}], "keys": [[p,part,kind]]}
+    content_season 从集标题「第N季」解析；主季文件用 Sxx 非 0 季号；
+    S00 且无季标记记为 None（未知内容季，按季查询时保守不命中）。
+    返回 {"items": [{period, part, kind, season, content_season, episode}],
+          "keys": [[content_season, period, part, kind]]}
     keys 为去重后的纯值列表（可直接 JSON 化/落盘缓存）。
     """
     items: list[dict] = []
@@ -457,21 +525,30 @@ def cross_season_inventory(files: Iterable) -> dict:
         lf = parse_local_filename(f)
         if lf["period"] is None:
             continue
-        key = (int(lf["period"]), lf["part"] or "", lf["kind"] or "")
+        content_season = lf.get("content_season")
+        key = (content_season, int(lf["period"]), lf["part"] or "",
+               lf["kind"] or "")
         if key in seen:
             continue
         seen.add(key)
         items.append({"period": lf["period"], "part": lf["part"],
                       "kind": lf["kind"], "season": lf["season"],
+                      "content_season": content_season,
                       "episode": lf["episode"]})
-    return {"items": items,
-            "keys": [list(k) for k in sorted(seen)]}
+    ordered = sorted(seen, key=lambda k: (
+        k[0] is None, k[0] if k[0] is not None else -1, k[1], k[2], k[3]))
+    return {"items": items, "keys": [list(k) for k in ordered]}
 
 
 def inventory_has(inv: Optional[dict], period: Optional[int],
                   part: Optional[str] = None,
-                  kind: Optional[str] = None) -> bool:
-    """跨季去重：已有同 期号+上下+类型 的内容即视为已存在。"""
+                  kind: Optional[str] = None,
+                  season: Optional[int] = None) -> bool:
+    """跨季去重：已有同内容季+同 期号+上下+类型 的内容即视为已存在。
+
+    season=None 时忽略内容季（兼容旧调用/旧库存）；给 season 时未知
+    内容季的旧文件保守不命中，避免把往季文件当成当前季已入库。
+    """
     if not inv or period is None:
         return False
     for item in inv.get("items") or []:
@@ -481,5 +558,11 @@ def inventory_has(inv: Optional[dict], period: Optional[int],
             continue
         if kind is not None and item.get("kind") != kind:
             continue
+        if season is not None:
+            item_season = item.get("content_season")
+            if item_season is None and item.get("season") not in (None, 0):
+                item_season = item.get("season")
+            if item_season != season:
+                continue
         return True
     return False

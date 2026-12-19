@@ -256,8 +256,10 @@ def test_cross_season_inventory_and_has(tmp_path):
         "junk.mkv",
     ]
     inv = rc.cross_season_inventory(files)
-    assert inv["keys"] == [[1, "", "加更"], [2, "上", "正片"], [10, "", "加更"]]
-    assert rc.inventory_has(inv, 1, None, "加更")
+    assert inv["keys"] == [[4, 1, "", "加更"], [4, 2, "上", "正片"],
+                           [4, 10, "", "加更"]]
+    assert rc.inventory_has(inv, 1, None, "加更", season=4)
+    assert not rc.inventory_has(inv, 1, None, "加更", season=3)
     assert rc.inventory_has(inv, 10, None, "加更")
     assert rc.inventory_has(inv, 2, "上", "正片")
     assert not rc.inventory_has(inv, 2, "下", "正片")
