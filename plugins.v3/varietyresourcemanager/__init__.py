@@ -15,6 +15,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -110,6 +111,79 @@ def _is_new_manage_form(config: dict) -> bool:
     保留此函数仅为识别/清理历史配置里遗留的一次性字段。
     """
     return "add_sub_id" in config or "add_tmdb_query" in config
+
+
+def _fmt_local_ts(ts) -> str:
+    """时间戳 → 本地可读时间（只读展示用，非法值显示 —）。"""
+    try:
+        value = int(ts)
+    except (TypeError, ValueError):
+        return "—"
+    if value <= 0:
+        return "—"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(value))
+    except (OverflowError, OSError, ValueError):
+        return "—"
+
+
+def _entries_by_season(contract: dict) -> dict[str, int]:
+    """按条目目标季统计条数（S4/S0 等）。"""
+    counts: dict[int, int] = {}
+    for entry in (contract or {}).get("entries") or []:
+        try:
+            season = int(entry.get("season"))
+        except (TypeError, ValueError):
+            season = 0
+        counts[season] = counts.get(season, 0) + 1
+    return {str(k): v for k, v in sorted(counts.items(), reverse=True)}
+
+
+def _read_nfo_lockdata(path: Path) -> Optional[bool]:
+    """只读判断 NFO 是否 lockdata=true；不可读返回 None（未知）。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+    match = re.search(r"<lockdata>\s*([^<]*?)\s*</lockdata>", text,
+                      re.IGNORECASE)
+    if not match:
+        return False
+    return match.group(1).strip().lower() == "true"
+
+
+def _contract_entry_file_state(entry: dict, root: Optional[Path]) -> dict:
+    """只读检查契约条目对应视频与 .nfo 是否存在/lockdata 状态。
+
+    路径不可达（无入库根目录、根目录不存在、rel_path 越界/为空）时返回
+    「未知」，绝不抛异常。
+    """
+    unknown = {"file": "未知", "nfo": "未知"}
+    rel = str((entry or {}).get("rel_path") or "").strip()
+    if root is None or not rel:
+        return unknown
+    try:
+        if not root.exists() or not root.is_dir():
+            return unknown
+        path = root / rel
+        if not is_within(path, root):
+            return unknown
+        exists = path.is_file()
+        file_state = "存在" if exists else "缺失"
+        nfo_path = path.with_suffix(".nfo")
+        if nfo_path.is_file():
+            locked = _read_nfo_lockdata(nfo_path)
+            if locked is True:
+                nfo_state = "存在（lockdata=true）"
+            elif locked is False:
+                nfo_state = "存在（lockdata=false）"
+            else:
+                nfo_state = "存在（lockdata 未知）"
+        else:
+            nfo_state = "缺失"
+        return {"file": file_state, "nfo": nfo_state}
+    except Exception:  # noqa: BLE001
+        return unknown
 
 
 def _cleaned_config(config: dict, resources: list) -> dict:
@@ -3163,7 +3237,9 @@ class VarietyResourceManager(_PluginBase):
                 "confirmed_version": contract.get("confirmed_version"),
                 "confirmed": canonical.is_contract_confirmed(contract),
                 "entries": len(contract.get("entries") or []),
+                "entries_by_season": _entries_by_season(contract),
                 "updated_at": contract.get("updated_at"),
+                "confirmed_at": contract.get("confirmed_at"),
             })
         return {"success": True, "message": "", "data": {"items": items,
                                                          "count": len(items)}}
@@ -4074,9 +4150,252 @@ class VarietyResourceManager(_PluginBase):
                      "content": [res_rules_panel(selected_res)]},
                 ]})
 
+        contract_section = None
+        if tab == "stats":
+            # v1.13.x：只读契约状态可视化（不发网络请求/不写契约/不改文件）
+            try:
+                raw_store = self._contracts_store()
+                normalized = []
+                for store_key, raw in raw_store.items():
+                    contract = canonical.normalize_contract(raw)
+                    if contract:
+                        normalized.append((store_key, contract))
+                res_order = {str(r.get("key") or ""): idx
+                             for idx, r in enumerate(self._resources)}
+                normalized.sort(key=lambda kv: (
+                    res_order.get(str(kv[1].get("key") or kv[0]), 9999),
+                    str(kv[1].get("key") or kv[0])))
+            except Exception as err:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：读取契约状态失败 {err}")
+                normalized = []
+            snap_store = self.get_data("tmdb_snapshots") or {}
+            if not isinstance(snap_store, dict):
+                snap_store = {}
+            staging_items = self.get_data("staging") or []
+            if not isinstance(staging_items, list):
+                staging_items = []
+            contract_panels = []
+            for store_key, contract in normalized:
+                ckey = str(contract.get("key") or store_key or "")
+                sub_id = contract.get("sub_id")
+                res = None
+                for r in self._resources:
+                    if str(r.get("key") or "") == ckey or \
+                            (sub_id is not None
+                             and str(r.get("sub_id")) == str(sub_id)):
+                        res = r
+                        break
+                show = (contract.get("show") or contract.get("title")
+                        or (res or {}).get("title") or ckey)
+                tmdb_id = contract.get("tmdb_id") or (res or {}).get("tmdb_id")
+                cv = contract.get("contract_version")
+                conf_v = contract.get("confirmed_version")
+                confirmed = canonical.is_contract_confirmed(contract)
+                entries = list(contract.get("entries") or [])
+                season_counts = _entries_by_season(contract)
+                split_text = " / ".join(
+                    f"S{s} {c}" for s, c in sorted(
+                        ((int(k), v) for k, v in season_counts.items()),
+                        reverse=True)) or "—"
+                updated_text = _fmt_local_ts(
+                    contract.get("confirmed_at") or contract.get("updated_at"))
+
+                # 缓存漂移：只用本地 TMDB 快照，绝不回源
+                snaps = []
+                if tmdb_id:
+                    main_season = int(contract.get("season")
+                                      or (res or {}).get("season") or 1)
+                    seasons = [main_season]
+                    if any(int(e.get("season") or 0) == 0
+                           for e in entries):
+                        seasons.append(0)
+                    for sn in seasons:
+                        snap = snap_store.get(
+                            canonical.snapshot_key(tmdb_id, sn))
+                        if isinstance(snap, dict):
+                            snaps.append(snap)
+                if not snaps:
+                    drift_state = "暂无快照"
+                    drift_reason = ""
+                    drift_color = None
+                    low_risk_count = 0
+                    drift = None
+                else:
+                    drift = canonical.detect_drift(contract, snaps)
+                    blocked = bool(drift.get("detected"))
+                    drift_state = "熔断中" if blocked else "正常"
+                    drift_reason = (canonical.drift_block_reason(drift)
+                                    if blocked else "")
+                    drift_color = "error" if blocked else "success"
+                    low_risk_count = len(drift.get("low_risk") or [])
+
+                ids = {ckey}
+                if res is not None:
+                    ids.add(str(res.get("key") or ""))
+                if sub_id is not None:
+                    ids.add(str(sub_id))
+                if res is not None and res.get("sub_id") is not None:
+                    ids.add(str(res.get("sub_id")))
+                staging_pending = sum(
+                    1 for item in staging_items
+                    if isinstance(item, dict)
+                    and item.get("status") == canonical.STAGING_STATUS_PENDING
+                    and str(item.get("res_key") or "") in ids)
+
+                root_val = (self._library_dir
+                            or (res or {}).get("library_dir") or "")
+                root = Path(root_val) if str(root_val).strip() else None
+
+                title_nodes = [
+                    span(f"{show}　"),
+                    chip(ckey, "primary"),
+                    chip(f"TMDB {tmdb_id}" if tmdb_id else "TMDB 未绑定"),
+                    chip(f"版本 v{cv}"),
+                    chip(f"已确认 v{conf_v}" if confirmed
+                         else f"待确认（已确认 v{conf_v}）",
+                         "success" if confirmed else "warning"),
+                    chip(f"条目 {len(entries)}"),
+                    chip(f"漂移：{drift_state}", drift_color),
+                ]
+                if staging_pending:
+                    title_nodes.append(chip(f"staging 待处理 {staging_pending}",
+                                            "warning"))
+
+                detail = [
+                    div([span(f"资源 key：{ckey}　TMDB ID：{tmdb_id or '未绑定'}")],
+                        "text-caption text-medium-emphasis"),
+                    div([span(f"契约版本 v{cv} / 已确认版本 v{conf_v}"
+                              f"（{'已确认' if confirmed else '待确认'}）")],
+                        "text-caption"),
+                    div([span(f"条目总数 {len(entries)}（{split_text}）")],
+                        "text-caption"),
+                    div([span(f"最近确认/更新：{updated_text}")],
+                        "text-caption"),
+                ]
+                drift_line = f"缓存漂移：{drift_state}"
+                if drift is not None:
+                    if drift_reason:
+                        drift_line += f" · {drift_reason}"
+                    drift_line += f" · 低风险差异 {low_risk_count} 条"
+                    if not drift_reason and low_risk_count:
+                        drift_line += "（仅预览，不移动/不改编号）"
+                detail.append(div([span(drift_line)],
+                                  "text-caption"
+                                  + (" text-error" if drift_color == "error"
+                                     else " text-medium-emphasis")))
+                detail.append(div([span(
+                    f"staging 待处理：{staging_pending} 条")],
+                    "text-caption text-medium-emphasis"))
+
+                # 条目详情：按目标季分组，只读检查文件与 .nfo
+                groups: dict[int, list[tuple[int, dict]]] = {}
+                for idx, entry in enumerate(entries):
+                    try:
+                        sn = int(entry.get("season"))
+                    except (TypeError, ValueError):
+                        sn = 0
+                    groups.setdefault(sn, []).append((idx, entry))
+                season_panels = []
+                for sn in sorted(groups, reverse=True):
+                    items = sorted(
+                        groups[sn],
+                        key=lambda pair: (
+                            int(pair[1].get("episode") or 0), pair[0]))
+                    entry_panels = []
+                    for idx, entry in items:
+                        ep = entry.get("episode")
+                        ep_int = int(ep) if ep is not None else 0
+                        title = str(entry.get("title") or "")
+                        ck = list(entry.get("content_key") or [])
+                        ck_s = ck[0] if len(ck) > 0 else ""
+                        ck_p = ck[1] if len(ck) > 1 else ""
+                        ck_part = ck[2] if len(ck) > 2 else ""
+                        ck_kind = ck[3] if len(ck) > 3 else ""
+                        ck_text = (f"季 {ck_s} / 期 {ck_p} / "
+                                   f"上下 {ck_part or '-'} / "
+                                   f"类型 {ck_kind or '-'}")
+                        rel_path = str(entry.get("rel_path") or "")
+                        fstate = _contract_entry_file_state(entry, root)
+                        ep_label = f"S{sn:02d}E{ep_int:02d}"
+                        entry_panels.append({
+                            "component": "VExpansionPanel",
+                            "props": {"value": f"contract:{ckey}:S{sn}:{idx}"},
+                            "content": [
+                                {"component": "VExpansionPanelTitle",
+                                 "content": [div([
+                                     span(f"{ep_label} · {title}"),
+                                     chip(f"文件：{fstate['file']}",
+                                          "success" if fstate["file"] == "存在"
+                                          else None),
+                                     chip(f"NFO：{fstate['nfo']}",
+                                          "success"
+                                          if "lockdata=true" in fstate["nfo"]
+                                          else None),
+                                 ], "text-left py-1")]},
+                                {"component": "VExpansionPanelText",
+                                 "content": [
+                                     div([span(f"{ep_label}　{title}")],
+                                         "text-subtitle-2"),
+                                     div([span(
+                                         f"tmdb_episode_id：{entry.get('tmdb_episode_id')}")],
+                                         "text-caption"),
+                                     div([span(f"content_key：{ck_text}")],
+                                         "text-caption"),
+                                     div([span(f"rel_path：{rel_path or '—'}")],
+                                         "text-caption text-break"),
+                                     div([span(
+                                         f"文件：{fstate['file']}　"
+                                         f"NFO：{fstate['nfo']}")],
+                                         "text-caption"),
+                                 ]}]})
+                    season_panels.append(div(
+                        [span(f"S{sn} · {len(items)} 条")],
+                        "text-subtitle-2 mt-3 mb-1"))
+                    season_panels.append({
+                        "component": "VExpansionPanels",
+                        "props": {"variant": "accordion"},
+                        "content": entry_panels})
+                detail.append(div(
+                    [span("契约条目（按目标季分组，点条目展开只读详情）")],
+                    "text-subtitle-2 mt-3"))
+                if season_panels:
+                    detail.extend(season_panels)
+                else:
+                    detail.append(alert("该契约暂无条目。", "info"))
+
+                contract_panels.append({
+                    "component": "VExpansionPanel",
+                    "props": {"value": f"contract:{ckey}"},
+                    "content": [
+                        {"component": "VExpansionPanelTitle",
+                         "content": [div(title_nodes, "text-left py-1")]},
+                        {"component": "VExpansionPanelText",
+                         "content": detail}]})
+
+            if contract_panels:
+                contract_body = [
+                    div([span("只读视图：契约版本/确认状态、缓存 TMDB 漂移与低风险"
+                              "差异、staging 待处理；不触发联网、不写契约、不移动文件。")],
+                        "text-caption text-medium-emphasis mb-2"),
+                    {"component": "VExpansionPanels",
+                     "props": {"variant": "accordion"},
+                     "content": contract_panels},
+                ]
+            else:
+                contract_body = [
+                    alert("暂无本地契约（尚未创建/确认任何契约版本）。"
+                          "受管订阅的契约生成与确认请通过契约 API/人工流程完成。",
+                          "info")]
+            contract_section = card(
+                [span("契约状态（本地编排）")], contract_body)
+
         if tab == "stats":
             # 统计页签：按规则到 TMDB Season 0 查对应资源，
             # 展示每集的下载 / 入库情况。
-            return [overview, tab_bar, card(
-                [span("TMDB 资源 · 每集下载与入库情况")], files_tab)]
+            return [overview, tab_bar,
+                    contract_section or card(
+                        [span("契约状态（本地编排）")],
+                        [alert("暂无本地契约（尚未创建/确认任何契约版本）。",
+                               "info")]),
+                    card([span("TMDB 资源 · 每集下载与入库情况")], files_tab)]
         return [overview, tab_bar, card(None, rules_body, cls="")]
