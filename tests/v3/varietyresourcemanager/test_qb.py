@@ -16,14 +16,18 @@ HASH = hashlib.sha1(INFO).hexdigest()
 class FakeQb:
     def __init__(self):
         self.calls = []
+        self.added = False
 
     def __call__(self, method, url, headers, body):
         self.calls.append((method, url, headers, body))
         if url.endswith("/api/v2/auth/login"):
             return 200, {"Set-Cookie": "SID=abc; path=/"}, b"Ok."
         if url.endswith("/api/v2/torrents/add"):
+            self.added = True
             return 200, {}, b"Ok."
         if "/api/v2/torrents/info?hashes=" in url:
+            if not self.added:
+                return 200, {}, b"[]"
             return 200, {}, json.dumps([{
                 "hash": HASH, "progress": 1.0, "state": "stalledUP",
                 "amount_left": 0, "save_path": "/dl/现在就出发",
@@ -111,6 +115,7 @@ def test_add_torrent_gives_up_when_never_visible(monkeypatch):
 
 def test_poll_complete_and_files():
     fake = FakeQb()
+    fake.added = True
     client = QbClient("http://qb:8080", "u", "p", transport=fake)
     info = client.torrent_info(HASH)
     assert QbClient.is_complete(info)

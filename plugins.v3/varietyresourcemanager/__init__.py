@@ -12,6 +12,7 @@ v1.12.0 起：界面不再展示未匹配/待确认记录（数据与 API 保留
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import threading
@@ -61,12 +62,33 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    parse_description_components, component_label,
                    component_kind, resolve_pack_components,
                    pack_components_all_present)
-from .qb import QbClient, magnet_hash, validate_torrent_bytes
+from .qb import (QbClient, magnet_hash, torrent_hash,
+                 validate_torrent_bytes)
 from .reconcile import (DEFAULT_FILENAME_FMT, apply_rename_plan,
                         build_rollback_manifest, build_tmdb_episode_map,
                         cross_season_inventory, find_video_files,
                         inventory_has, plan_s0_to_sn_links, reconcile_diff,
                         reconcile_plan, reconcile_summary, rollback_manifest)
+
+
+def _data_locked(fn):
+    """INV-08：API 读改写 records/pending/resources 与 run_once 共享锁。"""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._data_lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
+def _strict_confirm(value: Any) -> bool:
+    """API 安全门：严格布尔，拒绝 "false"/"0" 等 truthy 字符串。"""
+    if value is True:
+        return True
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1")
+    return False
 
 
 def _is_new_manage_form(config: dict) -> bool:
@@ -132,6 +154,9 @@ class VarietyResourceManager(_PluginBase):
     # H5：运行锁类级共享（跨实例防并发）；其余状态 init 时实例化
     # （类级空值仅作 init 前 get_form/get_page 的只读兜底）
     _run_lock = threading.Lock()
+    # INV-08：records/pending/resources 读改写共享锁（跨实例串行，
+    # API 与长跑 run_once 互斥；RLock 允许 API 内部嵌套调用）
+    _data_lock = threading.RLock()
     _resources: list = []
     _event_buffer: list = []
     _specials_cache: dict = {}
@@ -631,13 +656,23 @@ class VarietyResourceManager(_PluginBase):
         if not self._run_lock.acquire(blocking=False):  # H5 防并发
             logger.info("综艺资源管理器：已有一轮在运行，跳过本次")
             return
+        self._data_lock.acquire()
         records: dict = {}
         pending: list = []
+        records_loaded = False
+        pending_loaded = False
         try:
             self._specials_cache = {}
             self._s0_totals_pending = {}
-            records = self.get_data("records") or {}
-            pending = self.get_data("pending") or []
+            try:
+                records = self.get_data("records") or {}
+                records_loaded = True
+                pending = self.get_data("pending") or []
+                pending_loaded = True
+            except Exception as err:  # noqa: BLE001
+                # INV-02：读取失败不可用空集合覆盖既有存储
+                logger.error(f"综艺资源管理器：读取 records/pending 失败，跳过本轮 {err}")
+                return
             # M11：历史记录里的 page_url 可能含 passkey，清除不落盘
             for record in list(records.values()) + list(pending):
                 if isinstance(record, dict):
@@ -666,11 +701,13 @@ class VarietyResourceManager(_PluginBase):
                        f"新下载 {run_stats['downloaded_new']} · 待确认 {run_stats['pending_new']} · "
                        f"新入库 {run_stats['organized_new']}", run_stats)
         finally:
-            # H2：无论中途异常与否，记录/待确认/事件都落盘
+            # H2：无论中途异常与否，记录/待确认/事件都落盘；
+            # INV-02：只有成功读取的存储才允许写回，避免空值覆盖
             try:
-                if records:
+                if records_loaded and records:
                     self.save_data("records", records)
-                self.save_data("pending", pending)
+                if pending_loaded:
+                    self.save_data("pending", pending)
                 totals_pending = getattr(self, "_s0_totals_pending", {})
                 if totals_pending:
                     totals = self.get_data("s0_totals") or {}
@@ -680,6 +717,7 @@ class VarietyResourceManager(_PluginBase):
             except Exception as err:  # noqa: BLE001
                 logger.error(f"综艺资源管理器：落盘失败 {err}")
             self._run_lock.release()
+            self._data_lock.release()
 
     def _process_resource(self, res: dict, records: dict,
                           pending: list) -> dict:
@@ -762,7 +800,6 @@ class VarietyResourceManager(_PluginBase):
                     season=res.get("season")):
                 stats["exists"] += 1
                 continue
-            stats["matched"] += 1
             existing = records.get(key)
             if existing is not None:
                 # H8：手动映射无 hash / 待确认无 hash → 本轮重新下载
@@ -771,6 +808,8 @@ class VarietyResourceManager(_PluginBase):
                         not should_retry(existing):
                     stats["exists"] += 1
                     continue
+            # INV-10：matched 只计进入本轮处理的候选（已存在跳过不计入）
+            stats["matched"] += 1
             episode = match_tmdb_special(specials, info) if specials else None
             if existing is not None and existing.get("s0_episode"):
                 # 手动映射集号优先于自动匹配
@@ -792,17 +831,24 @@ class VarietyResourceManager(_PluginBase):
                                              records, pending, episode)
             if outcome == "downloading":
                 stats["downloaded_new"] += 1
-            elif outcome in ("pending", "pending_downloaded"):
+            elif outcome == "pending":
+                # INV-10：pending_new 仅统计未下载的新待确认，避免与
+                # downloaded_new 重复计数
                 stats["pending_new"] += 1
-                if outcome == "pending_downloaded":
-                    stats["downloaded_new"] += 1
+            elif outcome == "pending_downloaded":
+                stats["downloaded_new"] += 1
             elif outcome == "exists":
                 stats["exists"] += 1
             elif outcome == "download_failed":
                 stats["failed"] += 1
-        explanation = why_none(stats)
+        explain_stats = dict(stats)
+        if stats["exists"]:
+            # why_none 的 matched 表示符合条件总数（含已存在跳过项）
+            explain_stats["matched"] = stats["matched"] + stats["exists"]
+        explanation = why_none(explain_stats)
         detail = (f"关键字 {'、'.join(res['include']) or '全部'} · 候选 {stats['candidates']} 项 · "
                   f"相关 {stats['related']} 项 · 符合条件 {stats['matched']} 项 · "
+                  f"已存在/跳过 {stats['exists']} 项 · "
                   f"新下载 {stats['downloaded_new']} 项 · 待确认 {stats['pending_new']} 项")
         if explanation:
             detail += f"\n为什么没有下载：{explanation}"
@@ -820,6 +866,11 @@ class VarietyResourceManager(_PluginBase):
         tmdb_id = res.get("tmdb_id")
         self._active_records = records
         existing = records.get(key) or {}
+        # INV-01：失败状态退避后重试，必须丢弃旧 hash/files，重新搜索下载
+        retrying_failed = existing.get("status") in ("torrent_missing",
+                                                     "download_failed")
+        if retrying_failed:
+            pending[:] = [p for p in pending if p.get("key") != key]
         if episode is None and existing.get("s0_episode"):
             ep_title = existing.get("ep_title") or ""
             episode = TmdbEpisode(existing["s0_episode"], ep_title)
@@ -849,12 +900,14 @@ class VarietyResourceManager(_PluginBase):
                          else (episode.name if episode
                                else existing.get("ep_title"))),
             "status": "matched" if episode else "pending",
-            "hash": existing.get("hash"),
-            "files": existing.get("files") or [],
+            "hash": None if retrying_failed else existing.get("hash"),
+            "files": [] if retrying_failed else (existing.get("files") or []),
             "retry_count": int(existing.get("retry_count") or 0),
             "missing_rounds": 0,
             "created": existing.get("created") or int(time.time()),
         }
+        if retrying_failed:
+            record.pop("unresolved_files", None)
         record.pop("page_url", None)
         # 已入库/下载中同集跳过（合集逐文件拆分时不走此路）
         if episode is not None and not info.collection and any(
@@ -1465,6 +1518,19 @@ class VarietyResourceManager(_PluginBase):
             raise ValueError("站点返回的不是种子文件（可能是登录页）")
         return content
 
+    def _delete_qb_task(self, client, info_hash: str, reason: str) -> bool:
+        """删除 qB 任务并校验返回值；失败必须告警，不得宣称已移除。"""
+        try:
+            ok = bool(client.delete_torrent(info_hash))
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"综艺资源管理器：{reason}后删除任务异常 {err}")
+            ok = False
+        if not ok:
+            logger.error(
+                "综艺资源管理器：%s后删除 qB 任务失败 hash=%s，任务可能残留需人工清理",
+                reason, info_hash)
+        return ok
+
     def _download(self, res: dict, ctx) -> Optional[str]:
         """直连 qB Web API 加种到插件目录/<剧名>，返回 infohash。
 
@@ -1484,25 +1550,43 @@ class VarietyResourceManager(_PluginBase):
         enclosure = torrent.enclosure or ""
         info = parse_extra(torrent.title or "", torrent.description or "")
         is_collection = bool(info.collection)
+        known_hash = ""
         try:
             if enclosure.startswith("magnet:"):
+                known_hash = magnet_hash(enclosure) or ""
                 info_hash = client.add_torrent(
                     url=enclosure, save_path=save_path,
                     category=category, tags=tags, paused=is_collection)
             else:
                 content = self._fetch_torrent_bytes(torrent)
+                known_hash = torrent_hash(content) or ""
                 info_hash = client.add_torrent(
                     content=content, save_path=save_path,
                     category=category, tags=tags, paused=is_collection)
         except Exception as err:  # noqa: BLE001
-            logger.warning(f"综艺资源管理器：qB 加种失败 {err}")
-            return None
-        if info_hash is None:
-            logger.warning("综艺资源管理器：qB 加种被拒绝（登录或参数问题）")
-            return None
+            logger.warning(f"综艺资源管理器：qB 加种异常 {err}")
+            info_hash = None
+        # INV-06/F1/F2：请求超时/异常但任务可能已创建，按已知 hash 对账复用，
+        # 避免失败后下一轮重复加种产生孤儿/重复任务。
+        if not info_hash and known_hash:
+            try:
+                state, _existing = client.torrent_info_result(known_hash)
+            except Exception as err:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：加种后按 hash 对账异常 {err}")
+                state = "error"
+            if state == "ok":
+                logger.info(f"综艺资源管理器：加种异常但任务已存在，按 hash 复用 {known_hash}")
+                info_hash = known_hash
         if not info_hash and tags:
             # 解析不出 hash 时按标签反查：名称全等 + save_path 一致（M5）
-            for item in client.find_by_tag(tags):
+            try:
+                tagged = client.find_by_tag(tags)
+            except Exception as err:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：按标签反查任务异常 {err}")
+                tagged = None
+            for item in tagged or []:
+                if not isinstance(item, dict):
+                    continue
                 if item.get("name") == (torrent.title or "") and \
                         str(item.get("save_path") or "").rstrip("/") == \
                         save_path.rstrip("/"):
@@ -1513,16 +1597,23 @@ class VarietyResourceManager(_PluginBase):
         if is_collection:
             wanted = self._select_pack_files(client, info_hash, res, torrent)
             if wanted is None:
-                logger.warning("综艺资源管理器：整包选文件失败，已移除任务稍后重试")
-                client.delete_torrent(info_hash)
+                # QB-F3：临时 API 错误/校验失败保留任务，后续轮次复用
+                logger.warning("综艺资源管理器：整包选文件失败/暂不可用，保留任务稍后重试")
                 return None
             if not wanted:
-                logger.info("综艺资源管理器：整包内没有符合规则的目标文件，已移除任务")
-                client.delete_torrent(info_hash)
-                return ""
-            if not (client.resume_torrent(info_hash)
-                    or client.resume_torrent(info_hash)):
-                logger.warning("综艺资源管理器：选完文件后恢复任务失败")
+                if self._delete_qb_task(client, info_hash, "整包无目标文件"):
+                    logger.info("综艺资源管理器：整包内没有符合规则的目标文件，已移除任务")
+                    return ""
+                return None
+            try:
+                resumed = (client.resume_torrent(info_hash)
+                           or client.resume_torrent(info_hash))
+            except Exception as err:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：恢复任务异常 {err}")
+                resumed = False
+            if not resumed:
+                logger.warning("综艺资源管理器：选完文件后恢复任务失败，回滚删除任务")
+                self._delete_qb_task(client, info_hash, "恢复任务失败")
                 return None
         return info_hash
 
@@ -1535,12 +1626,17 @@ class VarietyResourceManager(_PluginBase):
         返回选中文件 id 列表；[]=包内没有目标文件；None=选文件失败。
         """
         files = client.wait_torrent_files(info_hash, retries=3, interval=0.5)
+        if files is None:
+            # QB-F3：临时 API 错误，返回 None 交由调用方保留任务稍后重试
+            return None
         if not files:
             # 磁力暂停时不取元数据：先启动拿到文件清单再暂停（同 MP）
             if not client.resume_torrent(info_hash):
                 return None
             files = client.wait_torrent_files(info_hash, retries=30, interval=1.0)
             client.pause_torrent(info_hash)
+            if files is None:
+                return None
         if not files:
             return None
         pairs = []
@@ -1613,13 +1709,19 @@ class VarietyResourceManager(_PluginBase):
         if state == "missing":
             record["missing_rounds"] = int(record.get("missing_rounds") or 0) + 1
             if record["missing_rounds"] >= 3:
+                rounds = record["missing_rounds"]
                 record["status"] = "torrent_missing"
                 record["retry_count"] = int(record.get("retry_count") or 0) + 1
                 record["last_attempt"] = int(time.time())
+                record["missing_rounds"] = 0
+                record.pop("unresolved_files", None)
+                # INV-01：转 torrent_missing 时同步移出 pending，避免残留
+                pending[:] = [p for p in pending
+                              if p.get("key") != record.get("key")]
                 self._emit("error", res,
                            f"{record.get('show')} 种子已删除",
                            f"Hash：{record.get('hash')}，连续 "
-                           f"{record['missing_rounds']} 轮 qB 中找不到该任务；"
+                           f"{rounds} 轮 qB 中找不到该任务；"
                            "退避后将重新搜索下载。")
             return 0
         record["missing_rounds"] = 0
@@ -1630,6 +1732,8 @@ class VarietyResourceManager(_PluginBase):
                          Path(record.get("download_dir") or self._download_dir)
                          / safe_name(record["show"]))
         files = client.torrent_files(record["hash"])
+        if files is None:
+            return 0  # QB-F3：临时 API 错误，下轮再整理
         if any("priority" in f for f in files):
             # v1.9.2：整包只下了选中的文件（priority=0 的没下载，不能算未拆开）
             files = [f for f in files if int(f.get("priority") or 0) > 0]
@@ -1640,7 +1744,6 @@ class VarietyResourceManager(_PluginBase):
             return 0
         specials = self._specials_for(res) if res and res.get("tmdb_id") else []
         linked_srcs = {f.get("src") for f in record.get("files") or []}
-        organized_any = False
         unresolved = []
         new_entries = []  # v1.10.0：本次新硬链成功的条目（用于入库通知）
         for name in video_names:
@@ -1649,11 +1752,15 @@ class VarietyResourceManager(_PluginBase):
                 unresolved.append(name)
                 continue
             if str(src) in linked_srcs:
-                organized_any = True
+                # INV-03：已有链接不算本轮新增组织/通知
                 continue
-            if not src.exists():
+            if not src.is_file():
                 content_path = Path(info.get("content_path") or "")
-                if content_path.exists() and is_within(content_path, save_path):
+                # INV-04：content_path 仅文件且在保存目录内、为视频后缀时可用；
+                # 多文件任务 content_path 是目录，绝不能传给 hardlink
+                if (content_path.is_file()
+                        and is_within(content_path, save_path)
+                        and content_path.suffix.lower() in VIDEO_EXTS):
                     src = content_path
                 else:
                     unresolved.append(name)
@@ -1694,7 +1801,6 @@ class VarietyResourceManager(_PluginBase):
                 entry["mode2"] = hardlink(src, dst2)
             record.setdefault("files", []).append(entry)
             new_entries.append(entry)
-            organized_any = True
             logger.info(f"综艺资源管理器：已入库 {dst}（{mode}）")
             # 合集拆分出的子集单独建记录，文件统计可见
             if record.get("collection") or \
@@ -1709,16 +1815,28 @@ class VarietyResourceManager(_PluginBase):
                         "organized_at": int(time.time())}
         if unresolved:
             # H7：拆不开的部分进待确认，不把多文件链到同一目标
+            prev_unresolved = record.get("unresolved_files") or []
+            changed = set(prev_unresolved) != set(unresolved)
             record["status"] = "pending_downloaded"
             record["unresolved_files"] = unresolved
-            if not any(p["key"] == record["key"] for p in pending):
+            if not any(p.get("key") == record.get("key") for p in pending):
                 pending.append(record)
-            self._emit("pending", res,
-                       f"{record['show']} 有 {len(unresolved)} 个文件待确认",
-                       "逐文件匹配 TMDB Season 0 失败，未自动入库：\n"
-                       + "\n".join(unresolved))
-            return 1 if organized_any else 0
-        if organized_any:
+            if changed:
+                # INV-03：unresolved 集合首次出现/变化才通知，避免每轮重复
+                self._emit("pending", res,
+                           f"{record['show']} 有 {len(unresolved)} 个文件待确认",
+                           "逐文件匹配 TMDB Season 0 失败，未自动入库：\n"
+                           + "\n".join(unresolved))
+            return 1 if new_entries else 0
+        if not new_entries:
+            # 已有链接但状态未收尾：静默标记，不计新增/不重复通知
+            if record.get("status") != "organized":
+                record["status"] = "organized"
+                record["organized_at"] = int(time.time())
+                pending[:] = [p for p in pending
+                              if p.get("key") != record.get("key")]
+            return 0
+        if new_entries:
             record["status"] = "organized"
             record["organized_at"] = int(time.time())
             if not record.get("collection") and not record.get("s0_episode") \
@@ -1935,6 +2053,7 @@ class VarietyResourceManager(_PluginBase):
         return {"success": True, "message": "",
                 "data": {"records": records, "pending": pending}}
 
+    @_data_locked
     def api_map_pending(self, key: str = "", s0_episode: int = 0,
                         ep_title: str = "",
                         payload: dict = Body(default=None)) -> dict:
@@ -1968,7 +2087,7 @@ class VarietyResourceManager(_PluginBase):
         record["status"] = "downloading" if record.get("hash") else "matched_manual"
         record["retry_count"] = 0
         record["last_attempt"] = 0
-        pending = [p for p in pending if p["key"] != key]
+        pending = [p for p in pending if p.get("key") != key]
         self.save_data("records", records)
         self.save_data("pending", pending)
         return {"success": True,
@@ -1996,6 +2115,7 @@ class VarietyResourceManager(_PluginBase):
         return {"success": result["ok"], "message": result["message"],
                 "data": result}
 
+    @_data_locked
     def api_add_resource(self, keyword: str = "", title: str = "",
                          tmdb_id: int = 0, year: str = "",
                          season: int = 1, sub_id: int = 0,
@@ -2032,6 +2152,7 @@ class VarietyResourceManager(_PluginBase):
                            "（页面自动刷新）",
                 "data": added[0]}
 
+    @_data_locked
     def api_update_resource(self, key: str = "",
                             enabled: Optional[bool] = None,
                             season: Optional[int] = None,
@@ -2078,6 +2199,7 @@ class VarietyResourceManager(_PluginBase):
                         "data": self._resources[i]}
         return {"success": False, "message": "资源不存在", "data": None}
 
+    @_data_locked
     def api_delete_resource(self, key: str = "",
                             payload: dict = Body(default=None)) -> dict:
         if payload:
@@ -2125,6 +2247,7 @@ class VarietyResourceManager(_PluginBase):
         self.save_data("ui_state", state)
         return {"success": True, "message": "", "data": state}
 
+    @_data_locked
     def api_add_selected(self) -> dict:
         """「添加」按钮：把下拉框选中的订阅电视剧纳入管理。"""
         state = dict(self.get_data("ui_state") or {})
@@ -2169,9 +2292,33 @@ class VarietyResourceManager(_PluginBase):
                 "data": list(reversed(events[-limit:]))}
 
     # ---------- v1.11.0 API：集号校对 / 跨季硬链接 ----------
+    def _reconcile_roots(self, res: dict) -> list[Path]:
+        roots = []
+        for value in (self._library_dir, (res or {}).get("library_dir"),
+                      self._second_link_dir):
+            if value and str(value).strip():
+                roots.append(Path(str(value).strip()))
+        return roots
+
+    @staticmethod
+    def _path_in_roots(path: str, roots: list[Path]) -> bool:
+        if not path or not str(path).strip() or not roots:
+            return False
+        try:
+            target = Path(str(path).strip())
+        except (TypeError, ValueError):
+            return False
+        return any(is_within(target, root) for root in roots)
+
     def _reconcile_scan(self, res: dict, season: int, path: str = "",
                         filename_fmt: str = "", strm_dir: str = ""):
         """主季目录（或指定 path）+ strm 目录里扫视频，生成校对计划。"""
+        roots = self._reconcile_roots(res)
+        # INV-09：path/strm_dir 白名单 resolve 校验，防扫描/改名任意目录
+        if path and not self._path_in_roots(path, roots):
+            return None, "path 不在允许的入库/第二链接目录内"
+        if strm_dir and not self._path_in_roots(strm_dir, roots):
+            return None, "strm_dir 不在允许的入库/第二链接目录内"
         episodes, err = self._season_map(res, season)
         if err:
             return None, err
@@ -2258,8 +2405,9 @@ class VarietyResourceManager(_PluginBase):
             key = payload.get("key", key) or ""
             path = payload.get("path", path) or ""
             filename_fmt = payload.get("filename_fmt", filename_fmt) or ""
-            confirm = bool(payload.get("confirm", confirm))
-        if not confirm:
+            if "confirm" in payload:
+                confirm = payload.get("confirm")
+        if not _strict_confirm(confirm):
             return {"success": False,
                     "message": "需传 confirm=true 才执行改名（默认只预览）",
                     "data": None}
@@ -2345,8 +2493,9 @@ class VarietyResourceManager(_PluginBase):
         if payload:
             sub_id = payload.get("sub_id", sub_id) or ""
             key = payload.get("key", key) or ""
-            confirm = bool(payload.get("confirm", confirm))
-        if not confirm:
+            if "confirm" in payload:
+                confirm = payload.get("confirm")
+        if not _strict_confirm(confirm):
             return {"success": False,
                     "message": "需传 confirm=true 才创建硬链接（默认只预览）",
                     "data": None}

@@ -70,17 +70,31 @@ def test_collection_detected_from_multi_sxx():
 
 def test_qb_paused_add_priority_and_resume():
     calls = []
+    state = {"added": False, "prio": {"0": 1, "1": 1, "2": 1}}
 
     def fake(method, url, headers, body):
         calls.append((method, url, body or b""))
         if url.endswith("/auth/login"):
             return 200, {"Set-Cookie": "SID=1; path=/"}, b"Ok."
         if url.endswith("/torrents/add"):
+            state["added"] = True
             return 200, {}, b"Ok."
         if "/torrents/info" in url:
+            if not state["added"]:
+                return 200, {}, b"[]"
             return 200, {}, json.dumps([{"hash": HASH}]).encode()
-        if url.endswith("/torrents/filePrio") or url.endswith("/torrents/resume") \
-                or url.endswith("/torrents/pause") or url.endswith("/torrents/delete"):
+        if "/torrents/files" in url:
+            return 200, {}, json.dumps([
+                {"id": fid, "name": name, "priority": int(state["prio"][str(fid)])}
+                for fid, name in ((0, "a.mkv"), (1, "b.mkv"), (2, "readme.txt"))]).encode()
+        if url.endswith("/torrents/filePrio"):
+            params = urllib.parse.parse_qs((body or b"").decode())
+            for fid in (params.get("id") or [""])[0].split("|"):
+                if fid:
+                    state["prio"][fid] = int((params.get("priority") or ["0"])[0])
+            return 200, {}, b""
+        if url.endswith("/torrents/resume") or url.endswith("/torrents/pause") \
+                or url.endswith("/torrents/delete"):
             return 200, {}, b""
         return 404, {}, b""
 
