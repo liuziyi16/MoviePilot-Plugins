@@ -2,7 +2,19 @@
 
 MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还有加更/花絮/预告/先导片等）。
 
-## v1.12.4 更新（当前）
+## v1.13.0 更新（当前）
+- **本地权威契约编排（canonical orchestrator）**：新增 `canonical.py`，以媒体库
+  现有文件与同名 NFO 为准生成并冻结每部受管资源的 S0 / 当前季契约
+  （`contract_version` / `confirmed_version`）。条目记录 `season`、`episode`、
+  `title`、`rel_path`、`tmdb_episode_id`、`title_locked`，`content_key` 按文件名
+  语义归一为（季、集、上/下、类型）。
+- 新增 API：`GET /contracts`、`GET /contract?sub_id=…`、
+  `POST /contract/confirm`（首次冻结为 initial freeze）、
+  `GET /reconcile/preview`；契约写入走单写者闸门，未确认契约不驱动改名/入库。
+- **TMDB 漂移熔断**：TMDB 集号与已确认契约不一致（数量突变或结构变化）时
+  preview 报告 `drift.detected` / `blocked=true`，只报告不自动改名、不移动文件。
+
+## v1.12.4 更新
 - **全量代码审计修复**：覆盖 `core.py` / `reconcile.py` / `__init__.py` / `qb.py`
   36 项确认问题并新增回归测试。重点：标题+描述合并识别整期多视频包、
   跨季库存区分内容季号、封堵非规范数字 IP SSRF、支持百位内中文期号并
