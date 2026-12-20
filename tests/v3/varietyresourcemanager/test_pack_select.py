@@ -225,7 +225,11 @@ def test_process_resource_searches_chinese_season_then_arabic(tmp_path):
     sys.modules["app.chain"] = types.ModuleType("app.chain")
     sys.modules["app.chain.search"] = search_mod
     stats = plugin._process_resource(plugin._resources[0], {}, [])
-    assert calls == ["现在就出发 第四季", "现在就出发 第4季"]
+    assert calls[:2] == ["现在就出发 第四季", "现在就出发 第4季"]
+    assert calls[2:] == [
+        "现在就出发 第四季 加更", "现在就出发 第4季 加更",
+        "现在就出发 第四季 还有加更", "现在就出发 第4季 还有加更",
+        "现在就出发 第四季 花絮", "现在就出发 第4季 花絮"]
     assert stats["candidates"] == 0
 
 

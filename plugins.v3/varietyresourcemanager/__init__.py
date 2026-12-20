@@ -69,7 +69,8 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    should_retry, status_label, why_none,
                    parse_description_components, component_label,
                    component_kind, resolve_pack_components,
-                   pack_components_all_present, content_intent_key)
+                   pack_components_all_present, content_intent_key,
+                   filter_s0_episodes)
 from .qb import (QbClient, magnet_hash, torrent_hash,
                  validate_torrent_bytes)
 from .reconcile import (DEFAULT_FILENAME_FMT, apply_rename_plan,
@@ -211,7 +212,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.15.0"
+    plugin_version = "1.16.0"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -1096,6 +1097,8 @@ class VarietyResourceManager(_PluginBase):
 
     def _save_s0_cache(self, tmdb_id: int,
                        episodes: list[TmdbEpisode]) -> None:
+        if getattr(self, "_suppress_s0_cache_write", False):
+            return
         try:
             cache = self.get_data("s0_cache") or {}
             cache[str(tmdb_id)] = {
@@ -1246,12 +1249,56 @@ class VarietyResourceManager(_PluginBase):
         deadline = time.time() + self._search_budget_seconds
         # rule_groups=[] 关默认过滤，避免衍生资源被规则丢弃
         contexts = []
+        queried: set[str] = set()
+
+        def _search_one(query: str) -> list:
+            if not query or query in queried:
+                return []
+            queried.add(query)
+            try:
+                return SearchChain().search_by_title(
+                    title=query, sites=res.get("sites") or None,
+                    mtype=MediaType.TV, rule_groups=[]) or []
+            except Exception as err:  # noqa: BLE001
+                logger.warning(
+                    f"综艺资源管理器：{res.get('title')} 搜索 {query} 失败 {err}")
+                return []
+
+        # 基础查询：先中文季，空了再退阿拉伯季（原逻辑）
         for keyword in keywords:
-            contexts = SearchChain().search_by_title(
-                title=keyword, sites=res.get("sites") or None,
-                mtype=MediaType.TV, rule_groups=[]) or []
-            if contexts:
+            if time.time() > deadline:
+                logger.warning(
+                    f"综艺资源管理器：{res['title']} 搜索超预算，截断候选")
                 break
+            found = _search_one(keyword)
+            if found:
+                contexts.extend(found)
+                break
+        # v1.16.0：按 include 关键字补搜（单站 ~100 条截断时，S0 花絮/
+        # 加更可能不在基础查询结果里），每个 include 词最多一组季变体，
+        # 结果全部合并，后续由 seen_keys 去重；include 为空不额外查。
+        season_suffixes = variants or [""]
+        include_terms = [str(w).strip() for w in (res.get("include") or [])
+                         if str(w).strip()]
+        for term in include_terms:
+            if time.time() > deadline:
+                logger.warning(
+                    f"综艺资源管理器：{res['title']} 搜索超预算，截断候选")
+                break
+            if any(term in kw for kw in keywords):
+                continue  # 关键字已在基础查询里，跳过重复
+            for suffix in season_suffixes:
+                query = f"{base_keyword} {suffix} {term}".strip()
+                if query in queried:
+                    continue
+                if time.time() > deadline:
+                    logger.warning(
+                        f"综艺资源管理器：{res['title']} 搜索超预算，截断候选")
+                    break
+                found = _search_one(query)
+                if found:
+                    contexts.extend(found)
+                    break
         specials = self._specials_for(res) if res.get("tmdb_id") else []
         # v1.11.0：跨季去重清单（记录已入库 + 媒体库 S0/SN 实际文件）
         inventory = self._cross_season_inventory(res, records)
@@ -2764,6 +2811,10 @@ class VarietyResourceManager(_PluginBase):
         return [
             {"path": "/records", "endpoint": self.api_records, "methods": ["GET"],
              "auth": "bear", "summary": "整理记录与待确认列表"},
+            {"path": "/init_existing", "endpoint": self.api_init_existing,
+             "methods": ["POST"], "auth": "bear",
+             "summary": ("一次性补写已有 qB 种子/媒体库 S0 文件为 organized 记录"
+                         "（默认预览，需 confirm=true 才写入）")},
             {"path": "/pending/map", "endpoint": self.api_map_pending,
              "methods": ["POST"], "auth": "bear", "summary": "手动映射待确认资源到 S0 集号"},
             {"path": "/run", "endpoint": self.api_run, "methods": ["POST"],
@@ -2845,6 +2896,238 @@ class VarietyResourceManager(_PluginBase):
                 record.pop("page_url", None)
         return {"success": True, "message": "",
                 "data": {"records": records, "pending": pending}}
+
+    @_data_locked
+    def api_init_existing(self, confirm: bool = False,
+                          sub_id: str = "", key: str = "",
+                          payload: dict = Body(default=None)) -> dict:
+        """v1.16.0：一次性把已有 qB 种子/媒体库文件补成 organized 记录。
+
+        默认 dry-run 只读扫描；仅 confirm 严格为 true 时写入 records。
+        不下载、不移动/改名/删除文件、不改 qB/pending/契约、不触发 Emby。
+        """
+        if payload:
+            if "confirm" in payload:
+                confirm = payload.get("confirm")
+            sub_id = payload.get("sub_id", sub_id) or ""
+            key = payload.get("key", key) or ""
+        confirm_ok = _strict_confirm(confirm)
+        only = str(sub_id or key or "").strip()
+        records = self.get_data("records") or {}
+        if not isinstance(records, dict):
+            records = {}
+        plan_items: list[dict] = []
+        scanned = 0
+        existing_count = 0
+        resource_count = 0
+        now = int(time.time())
+
+        for res in list(self._resources or []):
+            if not res.get("enabled", True):
+                continue
+            if only and only not in (str(res.get("key") or ""),
+                                     str(res.get("sub_id") or "")):
+                continue
+            if not res.get("tmdb_id"):
+                continue
+            contract = self._contract_for_resource(res)
+            if contract is None:
+                continue
+            resource_count += 1
+            old_suppress = getattr(self, "_suppress_s0_cache_write", False)
+            self._suppress_s0_cache_write = True
+            try:
+                specials = self._specials_for(res)
+            except Exception as err:  # noqa: BLE001
+                logger.warning(
+                    f"综艺资源管理器：初始化读取 S0 失败 {res.get('title')} {err}")
+                specials = []
+            finally:
+                self._suppress_s0_cache_write = old_suppress
+            target_eps = filter_s0_episodes(
+                specials, res.get("include") or [],
+                res.get("exclude") or [], res.get("season"))
+            contract_s0: dict[int, dict] = {}
+            for entry in contract.get("entries") or []:
+                try:
+                    if int(entry.get("season")) != 0:
+                        continue
+                    ep_num = int(entry.get("episode"))
+                except (TypeError, ValueError):
+                    continue
+                contract_s0.setdefault(ep_num, entry)
+            existing_eps: set[int] = set()
+            for rec in records.values():
+                if not isinstance(rec, dict):
+                    continue
+                if str(rec.get("sub_id") or "") != str(res.get("key") or ""):
+                    continue
+                try:
+                    existing_eps.add(int(rec.get("s0_episode")))
+                except (TypeError, ValueError):
+                    continue
+            # 只读读取 qB 全部种子，按 content_path 的 (dev, ino) 建索引
+            torrents: list = []
+            client = self._qb_client(res)
+            if client is not None:
+                try:
+                    torrents = client.list_torrents() or []
+                except Exception as err:  # noqa: BLE001
+                    logger.warning(
+                        f"综艺资源管理器：初始化读取 qB 种子失败 {err}")
+                    torrents = []
+
+            def _seeders(info: dict) -> int:
+                for field in ("num_complete", "num_seeds", "seeders"):
+                    if info.get(field) is not None:
+                        try:
+                            return int(info.get(field) or 0)
+                        except (TypeError, ValueError):
+                            return 0
+                return 0
+
+            qb_by_inode: dict[tuple, dict] = {}
+            for info in torrents:
+                if not isinstance(info, dict):
+                    continue
+                content_path = str(info.get("content_path") or "").strip()
+                if not content_path:
+                    continue
+                try:
+                    if not os.path.isfile(content_path):
+                        continue
+                    st = os.stat(content_path)
+                except OSError:
+                    continue
+                inode = (st.st_dev, st.st_ino)
+                prev = qb_by_inode.get(inode)
+                if prev is None or _seeders(info) > _seeders(prev):
+                    qb_by_inode[inode] = info
+
+            for ep in target_eps:
+                scanned += 1
+                ep_num = int(ep.episode_number)
+                if ep_num in existing_eps:
+                    existing_count += 1
+                    continue
+                entry = contract_s0.get(ep_num)
+                if entry is None:
+                    continue
+                rel = str(entry.get("rel_path") or "").strip()
+                if not rel:
+                    continue
+                dst: Optional[Path] = None
+                for root in self._reconcile_roots(res):
+                    try:
+                        cand = Path(root) / rel
+                        if is_within(cand, Path(root)) and cand.is_file():
+                            dst = cand
+                            break
+                    except (OSError, TypeError, ValueError):
+                        continue
+                if dst is None:
+                    continue
+                try:
+                    st = os.stat(dst)
+                except OSError:
+                    continue
+                init_key = f"init|S00E{ep_num}"
+                if init_key in records:
+                    existing_count += 1
+                    continue
+                qb_info = qb_by_inode.get((st.st_dev, st.st_ino))
+                ck = list(entry.get("content_key") or [])
+                period = ck[1] if len(ck) > 1 else None
+                part = str(ck[2] or "") if len(ck) > 2 else ""
+                extra_type = str(ck[3] or "") if len(ck) > 3 else ""
+                try:
+                    fallback = parse_extra(ep.name or "", "")
+                except Exception:  # noqa: BLE001
+                    fallback = ExtraInfo()
+                if period is None:
+                    period = fallback.period
+                if not part:
+                    part = fallback.part or ""
+                if not extra_type:
+                    extra_type = fallback.extra_type or ""
+                ep_title = ep.name or str(entry.get("title") or "")
+                file_entry: dict = {
+                    "dst": str(dst), "s0_episode": ep_num,
+                    "ep_title": ep_title,
+                    "contract_version": contract.get("contract_version"),
+                    "content_key": ck,
+                }
+                if qb_info is not None:
+                    content_path = str(qb_info.get("content_path") or "")
+                    file_entry["src"] = content_path
+                    file_entry["mode"] = "link"
+                    title = str(qb_info.get("name")
+                                or qb_info.get("title") or "qB 既有种子")
+                    site_name = "qB 既有种子"
+                    hash_val = qb_info.get("hash") or None
+                    try:
+                        size = int(qb_info.get("size")
+                                   or qb_info.get("total_size") or 0)
+                    except (TypeError, ValueError):
+                        size = 0
+                    seeders = _seeders(qb_info)
+                    init_source = "existing_qb"
+                else:
+                    file_entry["mode"] = "existing"
+                    title = "已有本地资源（非本插件下载）"
+                    site_name = ""
+                    hash_val = None
+                    size = int(getattr(st, "st_size", 0) or 0)
+                    seeders = 0
+                    init_source = "existing_file"
+                record = {
+                    "key": init_key, "sub_id": res.get("key"),
+                    "show": res.get("title"),
+                    "year": clean_year(res.get("year")),
+                    "title": title, "site_name": site_name, "size": size,
+                    "seeders": seeders, "hash": hash_val,
+                    "season": res.get("season"), "period": period,
+                    "part": part, "collection": False,
+                    "extra_type": extra_type,
+                    "tmdb_id": res.get("tmdb_id"), "s0_episode": ep_num,
+                    "ep_title": ep_title, "status": "organized",
+                    "files": [file_entry],
+                    "downloader": self._downloader_name(res),
+                    "download_dir": (res.get("download_dir")
+                                     or self._download_dir or ""),
+                    "library_dir": (res.get("library_dir")
+                                    or self._library_dir or ""),
+                    "created": now, "organized_at": now,
+                    "retry_count": 0, "missing_rounds": 0, "progress": 1,
+                    "init_source": init_source,
+                }
+                plan_items.append({
+                    "key": init_key, "sub_id": res.get("key"),
+                    "s0_episode": ep_num, "ep_title": ep_title,
+                    "title": title, "site_name": site_name,
+                    "hash": hash_val, "size": size,
+                    "dst": str(dst), "source": init_source,
+                    "files": [file_entry], "record": record,
+                })
+
+        if confirm_ok and plan_items:
+            updated = dict(records)
+            for item in plan_items:
+                updated[item["key"]] = item["record"]
+            self.save_data("records", updated)
+        imported = len(plan_items) if confirm_ok else 0
+        if confirm_ok:
+            message = (f"已补写 {imported} 条既有资源记录"
+                       if imported else "无可导入记录（已幂等/无匹配）")
+        else:
+            message = (f"预览：可导入 {len(plan_items)} 条"
+                       "（未写入，需 confirm=true）")
+        return {"success": True, "message": message, "data": {
+            "confirm": confirm_ok, "dry_run": not confirm_ok,
+            "resources": resource_count, "scanned": scanned,
+            "existing": existing_count, "imported": imported,
+            "importable": len(plan_items), "items": plan_items,
+        }}
 
     @_data_locked
     def api_map_pending(self, key: str = "", s0_episode: int = 0,

@@ -2,7 +2,25 @@
 
 MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还有加更/花絮/预告/先导片等）。
 
-## v1.15.0 更新（当前）
+## v1.16.0 更新（当前）
+- **自动搜索按 include 关键字补搜**：基础查询（`剧名 + 中文季`，为空再退
+  `剧名 + 阿拉伯季`）之外，对每个非空 include 词追加
+  `剧名 + 季（中文/阿拉伯变体）+ 关键字` 查询并合并候选（去重后进入原有
+  匹配/择优流程）。解决单站约 100 条截断时 S0 花絮/加更不在基础查询结果里
+  导致漏检；include 为空不额外查询，仍遵守搜索预算，单次查询失败只告警不中断。
+- **一次性初始化已有资源 `POST /init_existing`**：默认 dry-run 只读扫描
+  （返回 `importable` 数量与 `items` 清单），`confirm=true`（严格布尔）才写入
+  `records`。对每个启用且带 `tmdb_id`+契约的资源，按当前 include/exclude/season
+  规则取出应收 S0 集，用契约中 season=0 条目的 `rel_path` 找入库/第二链接根目录
+  真实存在的文件；只读列出 qB 种子并用 `content_path` 的 `(st_dev, st_ino)`
+  与目标文件 inode 对映，命中的种子提供 `title/site_name/hash/size/seeders`
+  （`files[].mode=link`、`init_source=existing_qb`）；无 qB 命中但文件存在也补一条
+  （`files[].mode=existing`、`init_source=existing_file`、标题「已有本地资源
+  （非本插件下载）」）。记录 `status=organized`、`collection=false`，key 稳定为
+  `init|S00E<集号>`；已有同 `s0_episode` 记录不覆盖，重复 confirm 幂等
+  `imported=0`。不下载、不移动/改名/删除文件、不改 qB/pending/契约、不触发 Emby。
+
+## v1.15.0 更新
 - **大面积标题变更人工确认闸门**：单份契约内 TMDB 标题变化条数
   达到 `required = max(3, ceil(20% × 条目总数))`（即 **≥3 条且 ≥20%**）
   时判为 `mass` 标题变更，`drift.detected=true` / `blocked=true`，

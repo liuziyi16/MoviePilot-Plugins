@@ -446,6 +446,17 @@ class QbClient:
             return None
         return items if isinstance(items, list) else None
 
+    def list_torrents(self) -> Optional[list[dict]]:
+        """列出全部种子（只读，复用 _authed_request；失败返回 None）。"""
+        status, body = self._authed_request("GET", "/api/v2/torrents/info")
+        if status != 200:
+            return None
+        try:
+            items = json.loads(body or b"[]")
+        except ValueError:
+            return None
+        return items if isinstance(items, list) else None
+
     def torrent_files(self, info_hash: str) -> Optional[list[dict]]:
         status, body = self._authed_request(
             "GET", "/api/v2/torrents/files?hash="
