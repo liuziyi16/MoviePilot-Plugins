@@ -2,7 +2,21 @@
 
 MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还有加更/花絮/预告/先导片等）。
 
-## v1.13.0 更新（当前）
+## v1.14.0 更新（当前）
+- **活跃待确认内容意图去重**：同内容已有 `downloading` / `pending_downloaded`
+  记录（特别是无 `s0_episode` 的特别篇）时，另一分辨率/另一去重键的候选
+  不再重复下载；判重用 内容季+期号+上下+归一类型，兼容「加更」与
+  「特别加更」字段解析差异，其余类型保持严格区分。
+- **无期号 TMDB S0 集名匹配**：TMDB 集名无期号（如「第4季 特别加更」）时
+  按季号+精确类型匹配；多候选/不确定返回 None 并记录告警，绝不猜测。
+- **pending_downloaded 自动重匹配**：无 `s0_episode` 的待确认记录每轮重试
+  TMDB S0 匹配，成功后更新 `s0_episode`/`ep_title` 并进入原整理入库流程，
+  不重新下载。
+- **孤儿任务清理**：qB 中 hash 已消失的 `pending_downloaded` 记录按既有
+  连续 3 轮 missing 语义收敛为 `torrent_missing` 并移出 pending；存活任务
+  不受影响。
+
+## v1.13.0 更新
 - **本地权威契约编排（canonical orchestrator）**：新增 `canonical.py`，以媒体库
   现有文件与同名 NFO 为准生成并冻结每部受管资源的 S0 / 当前季契约
   （`contract_version` / `confirmed_version`）。条目记录 `season`、`episode`、

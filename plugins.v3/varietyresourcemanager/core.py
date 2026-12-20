@@ -9,6 +9,7 @@ import errno
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
@@ -19,6 +20,8 @@ import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
+
+logger = logging.getLogger(__name__)
 
 # 衍生内容类型：长词优先（还有加更 必须先于 加更 匹配）
 EXTRA_TYPES: list[tuple[str, list[str]]] = [
@@ -342,6 +345,32 @@ def component_kind(extra_type: Optional[str]) -> str:
     return extra_type or "正片"
 
 
+# v1.14.0：内容意图去重。文件名/描述对「特别加更」与「加更」可能解析出
+# 不同类型名（如文件名 .加更.…Plus 只给出「加更」），判重时视为同一意图；
+# 其余类型（还有加更/花絮/花絮特辑等）保持严格区分。
+_EXTRA_TYPE_INTENT_ALIASES = {"特别加更": "加更"}
+
+
+def intent_extra_type(extra_type: Optional[str]) -> str:
+    value = (extra_type or "").strip()
+    return _EXTRA_TYPE_INTENT_ALIASES.get(value, value)
+
+
+def content_intent_key(season, period, part=None, extra_type=None,
+                       collection: bool = False) -> tuple:
+    """同一内容意图键（内容季 + 期号 + 上下 + 归一类型 + 是否整包）。"""
+    try:
+        season = int(season) if season is not None else None
+    except (TypeError, ValueError):
+        season = None
+    try:
+        period = int(period) if period is not None else None
+    except (TypeError, ValueError):
+        period = None
+    return (season, period, part or "", intent_extra_type(extra_type),
+            bool(collection))
+
+
 def parse_extra(title: str, description: str = "") -> ExtraInfo:
     """副标题优先（衍生词与期号通常在副标题），标题兜底。
 
@@ -486,15 +515,28 @@ def _type_exact_in_name(extra_type: str, name: str) -> bool:
 def _episode_matches(ep: TmdbEpisode, info: ExtraInfo) -> bool:
     """TMDB S0 集名形如「第4季 第7期加更」：季+期+上/下+类型四者对齐。
 
-    M1 收紧：无期号不自动匹配；集名无季标记时仅当资源季为
+    M1 收紧：带期号集名须期号一致；集名无季标记时仅当资源季为
     未知/第1季才认（否则可能是往季同名集，进待确认）；类型须精确。
+    v1.14.0：TMDB 集名无期号时（如「第4季 特别加更」），仅在资源带
+    期号、类型明确且无上下分段时，用季号+类型精确匹配，多候选由
+    match_tmdb_special 唯一性收敛。
     """
     if info.period is None or (not info.extra_type
                                and info.part not in ("上", "下")):
         return False
     name = ep.name or ""
     m = _PERIOD_RE.search(name)
-    if not m or _num(m.group(1)) != info.period:
+    if not m:
+        # 集名无期号：仅季号 + 精确类型（如 S0「第4季 特别加更」）
+        if _PERIOD_TOKEN_RE.search(name) or info.part or not info.extra_type:
+            return False
+        season_m = _SEASON_RE.search(name)
+        if not season_m:
+            return False
+        if info.season is None or _num(season_m.group(1)) != info.season:
+            return False
+        return _type_exact_in_name(info.extra_type, name)
+    if _num(m.group(1)) != info.period:
         return False
     if (m.group(2) or None) != (info.part or None):
         return False
@@ -512,9 +554,17 @@ def _episode_matches(ep: TmdbEpisode, info: ExtraInfo) -> bool:
 
 def match_tmdb_special(episodes: Iterable[TmdbEpisode],
                        info: ExtraInfo) -> Optional[TmdbEpisode]:
-    """在 TMDB Season 0 列表中找唯一匹配；多义/无期号返回 None（进待确认）。"""
+    """在 TMDB Season 0 列表中找唯一匹配；多义/不确定返回 None（进待确认）。"""
     hits = [ep for ep in episodes if _episode_matches(ep, info)]
-    return hits[0] if len(hits) == 1 else None
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        logger.warning(
+            "综艺资源管理器：TMDB S0 匹配存在 %d 个候选，拒绝猜测（季=%s 期=%s "
+            "上下=%s 类型=%s 候选集=%s）",
+            len(hits), info.season, info.period, info.part, info.extra_type,
+            [getattr(ep, "episode_number", None) for ep in hits])
+    return None
 
 
 _MAIN_PART_RE = re.compile(r"(?:^|[.\s_\-\[（(])part\s*\d+(?:$|[.\s_\]）)])",

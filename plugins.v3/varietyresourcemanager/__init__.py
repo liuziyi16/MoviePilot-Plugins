@@ -69,7 +69,7 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    should_retry, status_label, why_none,
                    parse_description_components, component_label,
                    component_kind, resolve_pack_components,
-                   pack_components_all_present)
+                   pack_components_all_present, content_intent_key)
 from .qb import (QbClient, magnet_hash, torrent_hash,
                  validate_torrent_bytes)
 from .reconcile import (DEFAULT_FILENAME_FMT, apply_rename_plan,
@@ -211,7 +211,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.13.0"
+    plugin_version = "1.14.0"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -1212,6 +1212,18 @@ class VarietyResourceManager(_PluginBase):
                         info.extra_type, season=res.get("season")):
                 stats["exists"] += 1
                 continue
+            # v1.14.0：活跃记录内容意图去重——已有 downloading/pending_downloaded
+            # 同内容（含无 s0_episode 的特别加更，兼容 加更/特别加更 字段差异）
+            # 时，另一分辨率/另一 key 的种子不得重复下载。
+            if not info.collection and info.period is not None \
+                    and self._find_active_intent(res, records, info,
+                                                 exclude_key=key) is not None:
+                logger.info(
+                    f"综艺资源管理器：{res['title']} 第{info.period}期"
+                    f"{info.extra_type or ''} 已有下载中/待整理记录，"
+                    f"跳过重复候选 {torrent.title}")
+                stats["exists"] += 1
+                continue
             # v1.12.3：整期多视频包——描述已枚举的组件（含上/下/加更/还有加更）
             # 全部在库存时跳过整个资源；只缺部分组件则进入选集，仅下载缺失组件
             if info.collection and pack_components_all_present(
@@ -1370,6 +1382,18 @@ class VarietyResourceManager(_PluginBase):
                        f"{res['title']} 第{info.period}期整包已存在跳过",
                        f"源种子：{torrent.title}（{torrent.site_name}）\n"
                        "同季同期整包已有下载/入库记录，不重复下载。")
+            return "exists"
+        # v1.14.0：非整包同一内容意图已有活跃下载/待整理记录 → 跳过
+        if not info.collection and info.period is not None and \
+                self._find_active_intent(res, records, info,
+                                         exclude_key=key) is not None:
+            record["status"] = "exists"
+            records[key] = record
+            self._emit("exists", res,
+                       f"{res['title']} 第{info.period}期"
+                       f"{info.extra_type or ''} 已存在下载中/待整理记录跳过",
+                       f"源种子：{torrent.title}（{torrent.site_name}）\n"
+                       "同内容已有下载中/待整理记录（含不同分辨率），不重复下载。")
             return "exists"
         # M9：S0 不可用且未匹配时只记录不下载（可配置放行），避免盲目全量下载
         if episode is None and tmdb_id and not s0_available \
@@ -2133,12 +2157,130 @@ class VarietyResourceManager(_PluginBase):
                        for it in items))
         return wanted
 
+    def _find_active_intent(self, res: dict, records: dict, info: ExtraInfo,
+                            exclude_key: str = "") -> Optional[dict]:
+        """v1.14.0：查找同资源同内容意图的活跃下载/待整理记录。
+
+        以内容意图键（内容季/期号/上下/归一类型）判重，兼容「加更」与
+        「特别加更」的字段解析差异；整包不在此路径（保留原有合集判重）。
+        """
+        if not isinstance(records, dict) or info is None or info.collection:
+            return None
+        mine = {str(res.get("key") or ""), str(res.get("sub_id") or "")}
+        mine.discard("")
+        intent = content_intent_key(
+            info.season if info.season is not None else res.get("season"),
+            info.period, info.part, info.extra_type, False)
+        for rec in records.values():
+            if not isinstance(rec, dict):
+                continue
+            if exclude_key and rec.get("key") == exclude_key:
+                continue
+            if str(rec.get("sub_id") or "") not in mine:
+                continue
+            if rec.get("collection"):
+                continue
+            if rec.get("status") not in ("downloading", "pending_downloaded"):
+                continue
+            if not rec.get("hash"):
+                continue
+            rec_intent = content_intent_key(
+                rec.get("season") if rec.get("season") is not None
+                else res.get("season"),
+                rec.get("period"), rec.get("part"), rec.get("extra_type"),
+                False)
+            if rec_intent == intent:
+                return rec
+        return None
+
+    def _rematch_pending_episode(self, record: dict,
+                                 res: Optional[dict]) -> Optional[TmdbEpisode]:
+        """v1.14.0：对无 s0_episode 的 pending_downloaded 记录重试 TMDB S0 匹配。
+
+        匹配成功只更新记录 s0_episode/ep_title，由原整理流程入库，不重新下载。
+        """
+        if not isinstance(record, dict) or record.get("collection"):
+            return None
+        if record.get("s0_episode"):
+            return None
+        if not res or not res.get("tmdb_id"):
+            return None
+        specials = self._specials_for(res)
+        if not specials:
+            return None
+        info = ExtraInfo(
+            season=(record.get("season") if record.get("season") is not None
+                    else res.get("season")),
+            period=record.get("period"), part=record.get("part"),
+            extra_type=record.get("extra_type"),
+            collection=bool(record.get("collection")))
+        if info.period is None or not info.extra_type:
+            parsed = parse_extra(record.get("title") or "",
+                                 record.get("description") or "")
+            if info.period is None:
+                info.period = parsed.period
+            if info.part is None:
+                info.part = parsed.part
+            if not info.extra_type:
+                info.extra_type = parsed.extra_type
+            if info.season is None:
+                info.season = parsed.season
+        episode = match_tmdb_special(specials, info)
+        if episode is None:
+            return None
+        record["s0_episode"] = episode.episode_number
+        record["ep_title"] = episode.name
+        logger.info(
+            f"综艺资源管理器：{record.get('show')} 第{info.period}期"
+            f"{info.extra_type or ''} 重匹配 TMDB S00E"
+            f"{episode.episode_number:02d}（{episode.name}）")
+        return episode
+
+    def _handle_torrent_missing(self, record: dict, pending: list,
+                                res: Optional[dict]) -> None:
+        """H3：连续 3 轮 qB 找不到该任务才判 torrent_missing 并移出 pending。"""
+        record["missing_rounds"] = int(record.get("missing_rounds") or 0) + 1
+        if record["missing_rounds"] < 3:
+            return
+        rounds = record["missing_rounds"]
+        record["status"] = "torrent_missing"
+        record["retry_count"] = int(record.get("retry_count") or 0) + 1
+        record["last_attempt"] = int(time.time())
+        record["missing_rounds"] = 0
+        record.pop("unresolved_files", None)
+        # INV-01：转 torrent_missing 时同步移出 pending，避免残留
+        pending[:] = [p for p in pending
+                      if p.get("key") != record.get("key")]
+        self._emit("error", res,
+                   f"{record.get('show')} 种子已删除",
+                   f"Hash：{record.get('hash')}，连续 "
+                   f"{rounds} 轮 qB 中找不到该任务；"
+                   "退避后将重新搜索下载。")
+
+    def _check_pending_missing(self, record: dict, pending: list,
+                               res: Optional[dict]) -> None:
+        """v1.14.0：无集号待确认记录只做 qB 存活/丢失收敛，不触发入库整理。"""
+        if not record.get("hash"):
+            return
+        client = self._qb_client(res, record.get("downloader") or "")
+        if client is None:
+            return
+        state, _info = client.torrent_info_result(record["hash"])
+        if state == "error":
+            return
+        if state == "missing":
+            self._handle_torrent_missing(record, pending, res)
+        else:
+            record["missing_rounds"] = 0
+
     def _organize_downloaded(self, records: dict, pending: list) -> int:
         """按 hash 轮询 qB 完成状态并硬链接入库。
 
         H2 逐条异常隔离；H3 请求失败不误判删除（连续 3 轮 missing
         才判 torrent_missing）；H4 按记录存的下载器取 client；
         H7 多文件种子逐文件解析期号/类型分别入库，拆不开进待确认。
+        v1.14.0：无集号 pending_downloaded 每轮重试 TMDB S0 匹配，匹配成功
+        走原整理流程；仍未匹配的仅做 qB 丢失收敛（清理已删任务孤儿记录）。
         """
         organized_count = 0
         res_by_key = {r["key"]: r for r in self._resources}
@@ -2149,8 +2291,29 @@ class VarietyResourceManager(_PluginBase):
                 continue
             if not record.get("hash"):
                 continue
-            # 非合集且无集号的待确认：等手动映射，不整理
+            res = res_by_key.get(record.get("sub_id"))
+            if record.get("status") == "pending_downloaded" \
+                    and not record.get("s0_episode") \
+                    and not record.get("collection"):
+                try:
+                    if self._rematch_pending_episode(record, res):
+                        for item in pending:
+                            if item.get("key") == record.get("key"):
+                                item["s0_episode"] = record.get("s0_episode")
+                                item["ep_title"] = record.get("ep_title")
+                except Exception as err:  # noqa: BLE001
+                    logger.warning(
+                        f"综艺资源管理器：重匹配 {record.get('show')} "
+                        f"{record.get('title')} 失败 {err}")
+            # 非合集且无集号的待确认：仍未匹配则只做丢失收敛，不整理
             if not record.get("s0_episode") and not record.get("collection"):
+                if record.get("status") == "pending_downloaded":
+                    try:
+                        self._check_pending_missing(record, pending, res)
+                    except Exception as err:  # noqa: BLE001
+                        logger.error(
+                            f"综艺资源管理器：检查待确认任务 {record.get('show')} "
+                            f"{record.get('title')} 失败 {err}")
                 continue
             try:
                 organized_count += self._organize_one(
@@ -2174,22 +2337,7 @@ class VarietyResourceManager(_PluginBase):
         if state == "error":
             return 0  # H3：请求失败本轮跳过，不改状态
         if state == "missing":
-            record["missing_rounds"] = int(record.get("missing_rounds") or 0) + 1
-            if record["missing_rounds"] >= 3:
-                rounds = record["missing_rounds"]
-                record["status"] = "torrent_missing"
-                record["retry_count"] = int(record.get("retry_count") or 0) + 1
-                record["last_attempt"] = int(time.time())
-                record["missing_rounds"] = 0
-                record.pop("unresolved_files", None)
-                # INV-01：转 torrent_missing 时同步移出 pending，避免残留
-                pending[:] = [p for p in pending
-                              if p.get("key") != record.get("key")]
-                self._emit("error", res,
-                           f"{record.get('show')} 种子已删除",
-                           f"Hash：{record.get('hash')}，连续 "
-                           f"{rounds} 轮 qB 中找不到该任务；"
-                           "退避后将重新搜索下载。")
+            self._handle_torrent_missing(record, pending, res)
             return 0
         record["missing_rounds"] = 0
         record["progress"] = info.get("progress")
