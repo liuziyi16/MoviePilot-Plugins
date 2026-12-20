@@ -46,7 +46,7 @@ class YiguanyingBridge(_PluginBase):
     plugin_name = "易观影账号桥"
     plugin_desc = "把 MoviePilot 用户创建/更新/删除实时推送给易观影（不传密码/哈希）；支持全量对账与签名校验。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_label = "工具"
     plugin_author = "Jackie"
     plugin_config_prefix = "ygybridge_"

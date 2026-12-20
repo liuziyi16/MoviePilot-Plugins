@@ -32,7 +32,7 @@
 ## 行为说明
 
 - **事件捕获**：包装 `app.application.security.user.UserService` 的 `create/update/delete/update_otp`（与综艺插件包装 `ScrapingChain` 同思路）；任何包装异常只记 warning，不影响 MP 用户操作；`stop_service` 时按引用恢复原方法，不重复包装。
-- **字段白名单**：只有 `mp_user_id/name/is_active/is_superuser/is_otp/avatar` 六个字段会离开 MP；不读取密码、哈希、OTP secret、permissions、settings。
+- **字段白名单**：只有 `mp_user_id/name/is_active/is_superuser/is_otp/avatar` 六个字段会离开 MP；不读取密码、哈希、OTP secret、permissions、settings。`avatar` 仅保留 http(s) URL 且长度 ≤512，MP 的 `data:image/...;base64` 大头像一律置空（实机联调发现 MP 头像常为数百 KB 的 data URI）。
 - **队列**：入队即 `save_data` 持久化（`pending_events`/`seq`/`dead_letters`/`stats`/`last_snapshot`/`pending_snapshot`）；单线程 FIFO 发送；2xx 移除；4xx 进死信（最多 100 条）；网络/429/5xx 按 1,2,4,8,16,32,60,120,300 秒退避，超过 8 次进死信；重试复用同一 `event_id`。
 - **签名**：`X-YGY-Timestamp` + `X-YGY-Nonce` + `X-YGY-Signature = hex(HMAC_SHA256(bridge_token, "{ts}.{nonce}.{raw_body}"))`，body 为紧凑 JSON UTF-8 字节。
 - **全量快照**：`/resync` 随时可用；启用后首次用户变更（或 `init_plugin` 后的首次 hook）与每隔 `reconcile_interval_seconds` 会尝试用当前 `UserService.list()` 生成快照入队。**说明**：受 MP V3 `UserService` 为请求级实例限制，插件没有在启动时后台直连数据库，启动快照采用「首次用户操作 / 手动 resync」触发；易观影侧 2 分钟轮询仍作为最终兜底（如集成后你希望改成后台定时快照，可在宿主提供全局 UserService 后调整）。
