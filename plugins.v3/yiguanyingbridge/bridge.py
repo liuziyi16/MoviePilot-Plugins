@@ -31,6 +31,7 @@ EVENT_TYPES = (EVENT_CREATED, EVENT_UPDATED, EVENT_DELETED)
 
 # 只允许这六个字段离开 MoviePilot（白名单；新增字段必须在 spec 中先修订）
 USER_FIELDS = ("mp_user_id", "name", "is_active", "is_superuser", "is_otp", "avatar")
+AVATAR_MAX_LEN = 512
 
 RETRY_DELAYS = (1, 2, 4, 8, 16, 32, 60, 120, 300)
 
@@ -61,13 +62,20 @@ def sanitize_user(obj: Any) -> Dict[str, Any]:
     except (TypeError, ValueError):
         mp_user_id = 0
     avatar = _get(obj, "avatar", None)
+    # MP 的 avatar 常常是 data:image/...;base64 大字符串（可达数百 KB），绝不能进事件/快照。
+    # 只保留 http(s) URL 且长度 <= 512，其余一律置空。
+    avatar_url = None
+    if isinstance(avatar, str):
+        s = avatar.strip()
+        if (s.startswith("http://") or s.startswith("https://")) and len(s) <= AVATAR_MAX_LEN:
+            avatar_url = s
     return {
         "mp_user_id": mp_user_id,
         "name": str(_get(obj, "name", "") or ""),
         "is_active": bool(_get(obj, "is_active", False)),
         "is_superuser": bool(_get(obj, "is_superuser", False)),
         "is_otp": bool(_get(obj, "is_otp", False)),
-        "avatar": str(avatar) if avatar else None,
+        "avatar": avatar_url,
     }
 
 
