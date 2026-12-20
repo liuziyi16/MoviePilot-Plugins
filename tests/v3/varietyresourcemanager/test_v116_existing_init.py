@@ -247,10 +247,10 @@ def test_init_existing_confirm_imports_from_qb_inode_and_existing_file(tmp_path)
     assert data["imported"] == 2 and data["importable"] == 2
     assert "records" in saved
     records = plugin._data["records"]
-    assert set(records) == {"old140", "init|S00E138", "init|S00E139"}
+    assert set(records) == {"old140", "init|sub35|S00E138", "init|sub35|S00E139"}
 
-    rec = records["init|S00E138"]
-    assert rec["key"] == "init|S00E138"
+    rec = records["init|sub35|S00E138"]
+    assert rec["key"] == "init|sub35|S00E138"
     assert rec["sub_id"] == "sub35" and rec["show"] == "现在就出发"
     assert rec["year"] == "2023" and rec["tmdb_id"] == 231620
     assert rec["status"] == "organized" and rec["collection"] is False
@@ -277,7 +277,7 @@ def test_init_existing_confirm_imports_from_qb_inode_and_existing_file(tmp_path)
     assert f["contract_version"] == 1
     assert f["content_key"] == [4, 1, "", "加更"]
 
-    rec2 = records["init|S00E139"]
+    rec2 = records["init|sub35|S00E139"]
     assert rec2["init_source"] == "existing_file"
     assert rec2["hash"] is None and rec2["title"] == "已有本地资源（非本插件下载）"
     assert rec2["site_name"] == "" and rec2["seeders"] == 0
@@ -287,7 +287,7 @@ def test_init_existing_confirm_imports_from_qb_inode_and_existing_file(tmp_path)
 
     # 已有同 s0_episode 记录不覆盖；不导入 S4 正片
     assert records["old140"]["title"] == "既有记录不应覆盖"
-    assert "init|S00E140" not in records
+    assert "init|sub35|S00E140" not in records
     assert not any(k.endswith("|S00E4") for k in records)
     # 不写 pending、不改契约、不下载、不改 qB、不触发刮削/Emby
     assert plugin._data["pending"] == [{"key": "keep-pending"}]
@@ -302,7 +302,7 @@ def test_init_existing_confirm_imports_from_qb_inode_and_existing_file(tmp_path)
     assert again["data"]["imported"] == 0
     assert again["data"]["items"] == []
     assert set(plugin._data["records"]) == {
-        "old140", "init|S00E138", "init|S00E139"}
+        "old140", "init|sub35|S00E138", "init|sub35|S00E139"}
     assert "records" not in saved
 
 
@@ -313,7 +313,7 @@ def test_init_existing_without_qb_uses_existing_file(tmp_path):
     assert result["success"] is True
     data = result["data"]
     assert data["imported"] == 3
-    rec = plugin._data["records"]["init|S00E138"]
+    rec = plugin._data["records"]["init|sub35|S00E138"]
     assert rec["init_source"] == "existing_file"
     assert rec["title"] == "已有本地资源（非本插件下载）"
     assert rec["hash"] is None
@@ -332,9 +332,9 @@ def test_init_existing_existing_record_same_episode_not_overwritten(tmp_path):
     assert result["success"] is True
     assert result["data"]["imported"] == 2  # 导入 139、140，跳过已有 138
     records = plugin._data["records"]
-    assert "init|S00E138" not in records
+    assert "init|sub35|S00E138" not in records
     assert records["custom"]["title"] == "人工记录"
-    assert "init|S00E139" in records and "init|S00E140" in records
+    assert "init|sub35|S00E139" in records and "init|sub35|S00E140" in records
 
 
 def test_init_existing_route_registered(tmp_path):

@@ -3031,7 +3031,7 @@ class VarietyResourceManager(_PluginBase):
                     st = os.stat(dst)
                 except OSError:
                     continue
-                init_key = f"init|S00E{ep_num}"
+                init_key = f"init|{res.get('key')}|S00E{ep_num}"
                 if init_key in records:
                     existing_count += 1
                     continue
