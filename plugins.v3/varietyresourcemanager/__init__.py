@@ -2414,6 +2414,10 @@ class VarietyResourceManager(_PluginBase):
         走原整理流程；仍未匹配的仅做 qB 丢失收敛（清理已删任务孤儿记录）。
         """
         organized_count = 0
+        # 已入库记录不应再残留旧的未整理告警字段
+        for record in records.values():
+            if record.get("status") == "organized":
+                record.pop("unresolved_files", None)
         res_by_key = {r["key"]: r for r in self._resources}
         for record in list(records.values()):
             if record.get("status") not in ("downloading",
@@ -2625,12 +2629,14 @@ class VarietyResourceManager(_PluginBase):
             if record.get("status") != "organized":
                 record["status"] = "organized"
                 record["organized_at"] = int(time.time())
+                record.pop("unresolved_files", None)
                 pending[:] = [p for p in pending
                               if p.get("key") != record.get("key")]
             return 0
         if new_entries:
             record["status"] = "organized"
             record["organized_at"] = int(time.time())
+            record.pop("unresolved_files", None)
             if not record.get("collection") and not record.get("s0_episode") \
                     and record.get("files"):
                 record["s0_episode"] = record["files"][0].get("s0_episode")
