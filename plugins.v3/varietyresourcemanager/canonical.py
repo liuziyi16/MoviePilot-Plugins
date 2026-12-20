@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -29,6 +30,12 @@ except ImportError:  # 单测：插件目录直接进 sys.path
 
 KIND_MAIN = "正片"
 STAGING_STATUS_PENDING = "pending"
+
+# v1.15.0：大面积标题变更人工确认闸门。
+# 一份契约内 title_changed 数量同时达到绝对下限与比例下限才视为大面积：
+# required = max(TITLE_MASS_CHANGE_MIN, ceil(TITLE_MASS_CHANGE_RATIO * total))
+TITLE_MASS_CHANGE_MIN = 3
+TITLE_MASS_CHANGE_RATIO = 0.20
 
 
 # ---------- 基础归一化 ----------
@@ -277,22 +284,114 @@ def _snapshots_list(snapshots) -> list[dict]:
     return [s for s in values if isinstance(s, dict)]
 
 
-def detect_drift(contract: Optional[dict], snapshots) -> dict:
+def title_changes_signature(changes: Iterable[dict]) -> str:
+    """标题变更集合稳定签名（仅由 episode_id + 旧/新标题决定，顺序无关）。"""
+    rows = []
+    for item in changes or []:
+        if not isinstance(item, dict):
+            continue
+        rows.append({
+            "tmdb_episode_id": str(item.get("tmdb_episode_id") or ""),
+            "season": _as_int(item.get("season")),
+            "episode": _as_int(item.get("episode")),
+            "contract_title": _norm_text(item.get("contract_title")),
+            "tmdb_title": _norm_text(item.get("tmdb_title")),
+        })
+    rows.sort(key=lambda r: (r["tmdb_episode_id"], r["season"] or -1,
+                             r["episode"] or -1, r["contract_title"],
+                             r["tmdb_title"]))
+    blob = json.dumps(rows, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _build_title_gate(entries: list, low_risk: list, contract_version,
+                      title_ack: Optional[dict] = None) -> dict:
+    """构造大面积标题变更判定信息与 keep ack 匹配状态。"""
+    changes = []
+    for item in low_risk or []:
+        if not isinstance(item, dict) \
+                or item.get("kind") != "title_changed":
+            continue
+        changes.append({
+            "tmdb_episode_id": item.get("tmdb_episode_id"),
+            "season": _as_int(item.get("season")),
+            "episode": _as_int(item.get("episode")),
+            "contract_title": _norm_text(item.get("contract_title")),
+            "tmdb_title": _norm_text(item.get("tmdb_title")),
+        })
+    changes.sort(key=lambda r: (str(r.get("tmdb_episode_id") or ""),
+                                 r.get("season") if r.get("season") is not None
+                                 else -1,
+                                 r.get("episode") if r.get("episode") is not None
+                                 else -1))
+    total = len(entries)
+    required = max(TITLE_MASS_CHANGE_MIN,
+                   int(math.ceil(TITLE_MASS_CHANGE_RATIO * total))) \
+        if total > 0 else TITLE_MASS_CHANGE_MIN
+    count = len(changes)
+    ratio = round(count / total, 4) if total > 0 else 0.0
+    ratio_pct = round(count * 100.0 / total, 1) if total > 0 else 0.0
+    signature = title_changes_signature(changes)
+    mass = bool(count > 0 and count >= required)
+    valid_ack = {}
+    if isinstance(title_ack, dict) and title_ack:
+        try:
+            ack_version = _as_int(title_ack.get("contract_version"))
+            cur_version = _as_int(contract_version)
+        except Exception:  # noqa: BLE001
+            ack_version, cur_version = None, None
+        if (str(title_ack.get("action") or "keep") == "keep"
+                and ack_version is not None and cur_version is not None
+                and ack_version == cur_version
+                and str(title_ack.get("signature") or "") == signature
+                and count > 0):
+            valid_ack = dict(title_ack)
+    acknowledged = bool(mass and valid_ack)
+    threshold_text = (f"≥{TITLE_MASS_CHANGE_MIN} 条且 "
+                      f"≥{int(round(TITLE_MASS_CHANGE_RATIO * 100))}%")
+    return {
+        "count": count,
+        "total": total,
+        "required": required,
+        "min_count": TITLE_MASS_CHANGE_MIN,
+        "ratio_threshold": TITLE_MASS_CHANGE_RATIO,
+        "ratio": ratio,
+        "ratio_pct": ratio_pct,
+        "mass": mass,
+        "signature": signature,
+        "threshold_text": threshold_text,
+        "acknowledged": acknowledged,
+        "ack": valid_ack,
+        "ack_stale": bool(title_ack and not valid_ack),
+        "changes": changes,
+    }
+
+
+def detect_drift(contract: Optional[dict], snapshots, *,
+                 title_ack: Optional[dict] = None) -> dict:
     """按 tmdb_episode_id 比较契约与 TMDB 快照。
 
-    结构性漂移（熔断）：已登记 episode_id 被移季/移集号/删除、集数突变。
-    低风险变化（只预览）：标题/简介/剧照不同，不触发文件移动或编号变化。
-    返回 {detected, structural, low_risk, summary, contract_entries}。
+    结构性漂移（熔断）：已登记 episode_id 被移季/移集号/删除、集数突变；
+    以及大面积标题变更（数量 ≥ max(3, ceil(20% * total))，且未被人工
+    「保留现状」ack 覆盖）。低风险变化（只预览）：小面积标题/简介/剧照差异，
+    不触发文件移动或编号变化。
+    返回 {detected, structural, low_risk, summary, contract_entries,
+          title_gate}。
     """
     contract = normalize_contract(contract) if contract else None
     entries = list((contract or {}).get("entries") or [])
     snaps = _snapshots_list(snapshots)
     structural: list[dict] = []
     low_risk: list[dict] = []
+    contract_version = (contract or {}).get("contract_version")
     if not entries or not snaps:
+        gate = _build_title_gate(entries, low_risk, contract_version,
+                                 title_ack)
         return {"detected": False, "structural": structural,
                 "low_risk": low_risk, "summary": [],
                 "contract_entries": len(entries),
+                "title_gate": gate,
                 "note": "无契约或无 TMDB 快照，未判定漂移"}
 
     snap_by_season = {}
@@ -393,6 +492,28 @@ def detect_drift(contract: Optional[dict], snapshots) -> dict:
                            f"{contract_count} → {tmdb_count}（突变熔断）"),
             })
 
+    # v1.15.0：大面积标题变更人工确认闸门。title_changed 仍保留在
+    # low_risk 供预览；达到阈值且未被「保留现状」ack 覆盖时追加结构性漂移。
+    title_gate = _build_title_gate(entries, low_risk, contract_version,
+                                   title_ack)
+    if title_gate["mass"] and not title_gate["acknowledged"]:
+        structural.insert(0, {
+            "kind": "mass_title_change",
+            "count": title_gate["count"],
+            "total": title_gate["total"],
+            "required": title_gate["required"],
+            "ratio_pct": title_gate["ratio_pct"],
+            "threshold_text": title_gate["threshold_text"],
+            "signature": title_gate["signature"],
+            "reason": (
+                f"大面积标题变更：{title_gate['count']}/"
+                f"{title_gate['total']} 条标题变化"
+                f"（阈值：{title_gate['threshold_text']}，"
+                f"本契约需 ≥{title_gate['required']} 条；"
+                f"占比 {title_gate['ratio_pct']}%），"
+                f"需人工确认「保留现状」或「采用新标题」"),
+        })
+
     return {
         "detected": bool(structural),
         "structural": structural,
@@ -400,7 +521,64 @@ def detect_drift(contract: Optional[dict], snapshots) -> dict:
         "summary": structural + low_risk,
         "contract_entries": len(entries),
         "seasons_checked": sorted(snap_by_season),
+        "title_gate": title_gate,
     }
+
+
+def build_adopted_title_entries(contract: Optional[dict],
+                                drift: Optional[dict]
+                                ) -> tuple[Optional[list], list[dict], str]:
+    """构造「采用新标题」条目：只改 title_changed 条目的 title。
+
+    保留 content_key/season/episode/tmdb_episode_id/rel_path/顺序等全部
+    其它字段不变；存在其它结构性漂移或非大面积标题变更时拒绝。
+    """
+    contract = normalize_contract(contract) if contract else None
+    if not contract:
+        return None, [], "契约不存在"
+    gate = (drift or {}).get("title_gate") or {}
+    if not gate.get("mass"):
+        return None, [], "当前不属于大面积标题变更（未达数量/比例阈值）"
+    others = [x for x in (drift or {}).get("structural") or []
+              if isinstance(x, dict)
+              and x.get("kind") != "mass_title_change"]
+    if others:
+        return None, [], (
+            "存在其它结构性漂移，不能采用新标题："
+            + "；".join(str(x.get("reason") or x.get("kind") or "")
+                       for x in others[:3]))
+    tmdb_titles = {}
+    for item in (drift or {}).get("low_risk") or []:
+        if isinstance(item, dict) and item.get("kind") == "title_changed":
+            tmdb_titles[str(item.get("tmdb_episode_id"))] = item
+    if not tmdb_titles:
+        return None, [], "未找到标题变更条目"
+    entries = []
+    changed = []
+    seen = set()
+    for raw in contract.get("entries") or []:
+        entry = dict(raw)
+        eid = str(entry.get("tmdb_episode_id"))
+        if eid and eid in tmdb_titles:
+            item = tmdb_titles[eid]
+            old_title = entry.get("title") or ""
+            new_title = _norm_text(item.get("tmdb_title"))
+            if new_title:
+                entry["title"] = new_title
+                changed.append({
+                    "tmdb_episode_id": entry.get("tmdb_episode_id"),
+                    "content_key": list(entry.get("content_key") or []),
+                    "season": entry.get("season"),
+                    "episode": entry.get("episode"),
+                    "rel_path": entry.get("rel_path") or "",
+                    "old_title": old_title,
+                    "new_title": new_title,
+                })
+                seen.add(eid)
+        entries.append(entry)
+    if len(seen) != len(tmdb_titles):
+        return None, [], "部分标题变更条目无法在契约中定位"
+    return entries, changed, ""
 
 
 def drift_block_reason(drift: dict) -> str:

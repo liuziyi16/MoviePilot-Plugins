@@ -2,7 +2,43 @@
 
 MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还有加更/花絮/预告/先导片等）。
 
-## v1.14.0 更新（当前）
+## v1.15.0 更新（当前）
+- **大面积标题变更人工确认闸门**：单份契约内 TMDB 标题变化条数
+  达到 `required = max(3, ceil(20% × 条目总数))`（即 **≥3 条且 ≥20%**）
+  时判为 `mass` 标题变更，`drift.detected=true` / `blocked=true`，
+  并在 `drift_block_reason` 写明数量/阈值（如 `4/20 条，阈值 ≥3 条且 ≥20%，
+  本契约需 ≥4 条`）；`title_gate` 返回 `count/total/required/ratio/ratio_pct/
+  mass/signature/acknowledged` 等。阈值以下仍只作为低风险差异预览，
+  不阻断自动流程。
+- **人工二选一（契约状态卡片警告 + 按钮）**：当 `title_gate.mass` 且未确认
+  保留时显示警告（旧标题→新标题，最多展示前 5 条）与「保留现状」/
+  「采用新标题（升契约版本并更新锁定 NFO，不重命名文件）」按钮；页面渲染
+  仍不联网、不写契约、不移动文件。已确认保留时显示「已确认保留旧标题
+  （时间）」，不重复警告、不再显示保留按钮（保留改用新标题入口）。
+- **保留现状（keep）**：只写插件数据 `contract_title_acks[契约键]`
+  （`contract_version`、当前标题变更集合的稳定 `signature`、`count`、
+  `action=keep`、`decided_at`），不改契约、不改文件、不改 NFO。同一契约版本
+  且签名完全相同时 `detected=false`（preview / apply / 数据页缓存漂移一致
+  生效）；TMDB 标题集合再变（签名变化）或契约版本变化后自动失效并重新提示。
+- **采用新标题（adopt）**：需 `confirm=true`；仅允许除 mass 标题变更外无其它
+  结构性漂移。仅把 `title_changed` 条目的 `title` 更新为当前 TMDB 新标题，
+  `content_key/season/episode/tmdb_episode_id/rel_path/order` 等全部保持
+  不变（**不重命名、不移动任何媒体文件**）；调用
+  `confirm_contract_version(confirm=True)` 升契约版本并保留 `history`；
+  事务性更新 library / 第二硬链根目录中已存在的对应 NFO 标题（锁定语义不变、
+  写前备份，解析失败或任一写入失败则整单中止并回滚已写 NFO）；成功后清除
+  该契约 keep ack，并在 `contract_title_rollbacks` 写入 adoption manifest
+  （旧契约快照、条目、变更、NFO 备份清单、时间；保留最近 20 条）。
+- **新增 API**：
+  - `POST /contract/title/decide`：`key` 或 `sub_id` + `action=keep|adopt`
+    + `confirm=true`（严格布尔，兼容 JSON body 与 query），返回
+    `success/message/data` 供 UI 自动刷新。
+  - `POST /contract/title/rollback`：`manifest_id` + `confirm=true`，
+    版本只增（生成新的 confirmed 版本恢复旧标题）并恢复 NFO 标题/备份，
+    重复回滚幂等。
+  - 两者均注册在 `get_api()`，`auth=bear`。
+
+## v1.14.0 更新
 - **活跃待确认内容意图去重**：同内容已有 `downloading` / `pending_downloaded`
   记录（特别是无 `s0_episode` 的特别篇）时，另一分辨率/另一去重键的候选
   不再重复下载；判重用 内容季+期号+上下+归一类型，兼容「加更」与

@@ -211,7 +211,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.14.0"
+    plugin_version = "1.15.0"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -378,6 +378,88 @@ class VarietyResourceManager(_PluginBase):
         self.save_data("canonical_contracts", store)
         return contract
 
+    # v1.15.0：大面积标题变更「保留现状」确认（ack）存取
+    def _contract_title_acks(self) -> dict:
+        acks = self.get_data("contract_title_acks") or {}
+        return dict(acks) if isinstance(acks, dict) else {}
+
+    @staticmethod
+    def _contract_identity(contract: Optional[dict],
+                           fallback: str = "") -> str:
+        contract = contract or {}
+        return str(contract.get("key") or contract.get("sub_id")
+                   or fallback or "")
+
+    def _title_ack_for(self, contract: Optional[dict],
+                       res: Optional[dict] = None) -> dict:
+        acks = self._contract_title_acks()
+        wants = []
+        for value in (self._contract_identity(contract),
+                      (res or {}).get("key"),
+                      (contract or {}).get("sub_id"),
+                      (res or {}).get("sub_id")):
+            if value is not None and str(value).strip():
+                wants.append(str(value).strip())
+        for want in wants:
+            ack = acks.get(want)
+            if isinstance(ack, dict):
+                return dict(ack)
+        for ack in acks.values():
+            if isinstance(ack, dict) and str(
+                    ack.get("contract_key") or "") in wants:
+                return dict(ack)
+        return {}
+
+    def _save_title_ack(self, contract_key: str, ack: dict) -> dict:
+        key = str(contract_key or "")
+        acks = self._contract_title_acks()
+        acks[key] = ack
+        self.save_data("contract_title_acks", acks)
+        return ack
+
+    def _clear_title_ack(self, contract_key: str,
+                         contract: Optional[dict] = None) -> None:
+        keys = {str(contract_key or "")}
+        if contract:
+            keys.add(self._contract_identity(contract))
+        acks = self._contract_title_acks()
+        changed = False
+        for key in list(acks):
+            ack = acks.get(key)
+            if str(key) in keys or (isinstance(ack, dict)
+                                    and (str(ack.get("contract_key") or "")
+                                         in keys
+                                         or str(ack.get("contract_key") or "")
+                                         == self._contract_identity(contract))):
+                acks.pop(key, None)
+                changed = True
+        if changed:
+            self.save_data("contract_title_acks", acks)
+
+    def _resolve_contract_target(self, sub_id: str = "", key: str = ""
+                                 ) -> tuple[Optional[dict], Optional[dict]]:
+        res = self._find_resource(sub_id=sub_id, key=key)
+        contract = self._contract_for_resource(res) if res else None
+        if contract is None:
+            store = self._contracts_store()
+            for want in (key, sub_id):
+                if want and str(want) in store:
+                    contract = canonical.normalize_contract(store[str(want)])
+                    if contract:
+                        break
+            if contract is None:
+                wants = {str(x) for x in (key, sub_id) if x not in (None, "")}
+                for raw in store.values():
+                    candidate = canonical.normalize_contract(raw)
+                    if not candidate:
+                        continue
+                    ids = {str(candidate.get("key") or ""),
+                           str(candidate.get("sub_id") or "")}
+                    if wants & ids:
+                        contract = candidate
+                        break
+        return res, contract
+
     def _snapshot_season(self, tmdb_id, season: int, episodes: list,
                          now: Optional[int] = None) -> tuple[dict, bool]:
         """读取 TMDB 季数据时记录 (fetched_at, content_hash, snapshot)。
@@ -415,7 +497,9 @@ class VarietyResourceManager(_PluginBase):
             snap, _changed = self._snapshot_season(
                 int(tmdb_id), int(sn), episodes)
             snaps.append(snap)
-        return canonical.detect_drift(contract, snaps), snaps, ""
+        return canonical.detect_drift(
+            contract, snaps,
+            title_ack=self._title_ack_for(contract, res)), snaps, ""
 
     def _contract_entries_from_tmdb(self, res: dict,
                                     contract: Optional[dict] = None,
@@ -2737,6 +2821,17 @@ class VarietyResourceManager(_PluginBase):
             {"path": "/contract/confirm", "endpoint": self.api_contract_confirm,
              "methods": ["POST"], "auth": "bear",
              "summary": "人工确认新契约版本（需 confirm=true，版本只增）"},
+            {"path": "/contract/title/decide",
+             "endpoint": self.api_contract_title_decide,
+             "methods": ["POST"], "auth": "bear",
+             "summary": ("大面积标题变更人工二选一：action=keep 保留现状 / "
+                         "adopt 采用新标题（需 confirm=true；adopt 升契约"
+                         "版本并更新锁定 NFO，不重命名文件）")},
+            {"path": "/contract/title/rollback",
+             "endpoint": self.api_contract_title_rollback,
+             "methods": ["POST"], "auth": "bear",
+             "summary": ("按 manifest_id 回滚标题采用（需 confirm=true；"
+                         "升新契约版本并恢复 NFO 标题）")},
             {"path": "/staging", "endpoint": self.api_staging,
              "methods": ["GET"], "auth": "bear",
              "summary": "未匹配/未知文件 staging（待确认，不移动不删除）"},
@@ -3502,6 +3597,412 @@ class VarietyResourceManager(_PluginBase):
                          "confirmed_version":
                              new_contract.get("confirmed_version"),
                          "entry_count": len(new_contract.get("entries") or [])}}
+
+    # ---------- v1.15.0：大面积标题变更人工确认 / 采用新标题 / 回滚 ----------
+    def _collect_title_nfo_targets(self, res: Optional[dict],
+                                   pairs: list[tuple[dict, dict, dict]]
+                                   ) -> dict[str, dict]:
+        """定位受管条目在 library / 第二硬链根目录中已存在的 NFO。"""
+        roots = []
+        seen_roots = set()
+        for root in self._reconcile_roots(res or {}):
+            tag = str(root)
+            if tag and tag not in seen_roots:
+                seen_roots.add(tag)
+                roots.append(root)
+        targets: dict[str, dict] = {}
+        for old_entry, new_entry, change in pairs or []:
+            rel = str((old_entry or {}).get("rel_path")
+                      or (new_entry or {}).get("rel_path") or "").strip()
+            if not rel:
+                continue
+            for root in roots:
+                try:
+                    candidate = root / rel
+                    if not is_within(candidate, root):
+                        continue
+                    nfo_path = candidate.with_suffix(".nfo")
+                    if not is_within(nfo_path, root) or not nfo_path.is_file():
+                        continue
+                    tag = str(nfo_path.resolve())
+                    if tag in targets:
+                        continue
+                    targets[tag] = {
+                        "path": nfo_path,
+                        "old_entry": old_entry,
+                        "new_entry": new_entry,
+                        "meta": {
+                            "tmdb_episode_id": (change or {}).get(
+                                "tmdb_episode_id"),
+                            "old_title": (change or {}).get("old_title", ""),
+                            "new_title": (change or {}).get("new_title", ""),
+                        },
+                    }
+                except (OSError, ValueError):
+                    continue
+        return targets
+
+    @staticmethod
+    def _plan_title_nfo_writes(targets: dict[str, dict]):
+        """写前预演：读取并解析全部现有 NFO；任一失败整单中止。"""
+        plan = []
+        for tag in sorted(targets):
+            item = targets[tag]
+            path = item["path"]
+            try:
+                old_text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError as err:
+                return None, f"读取 NFO 失败，已中止：{path}（{err}）"
+            new_text, perr = canonical.update_nfo_xml(old_text,
+                                                      item["new_entry"])
+            if perr:
+                return None, f"NFO 解析失败，已中止：{path}（{perr}）"
+            plan.append({**item, "old_text": old_text,
+                         "will_change": old_text != new_text})
+        return plan, ""
+
+    @staticmethod
+    def _restore_title_nfos(written: list[dict]) -> None:
+        for item in reversed(written or []):
+            path = item.get("path")
+            backup = item.get("backup")
+            try:
+                p = Path(str(path))
+                if backup and Path(str(backup)).is_file():
+                    p.write_bytes(Path(str(backup)).read_bytes())
+                elif item.get("old_text") is not None:
+                    p.write_text(str(item.get("old_text")), encoding="utf-8")
+            except OSError as err:
+                logger.warning(
+                    f"综艺资源管理器：回滚 NFO 失败 {path}：{err}")
+
+    def _write_title_nfo_targets(self, targets: dict[str, dict]
+                                 ):  # noqa: E501
+        """预演 + 事务性更新 NFO；任一步失败恢复全部已写文件。"""
+        plan, err = self._plan_title_nfo_writes(targets)
+        if err:
+            return None, [], err
+        records: list[dict] = []
+        written: list[dict] = []
+        try:
+            for item in plan:
+                path = item["path"]
+                if not item.get("will_change"):
+                    records.append({
+                        "path": str(path), "status": "unchanged",
+                        "backup": "", **item.get("meta", {})})
+                    continue
+                result = canonical.write_locked_nfo(path, item["new_entry"])
+                status = result.get("status")
+                if status == "skipped" or result.get("error"):
+                    raise RuntimeError(result.get("error") or "NFO 写入被跳过")
+                record = {"path": str(path), "status": status,
+                          "backup": result.get("backup") or "",
+                          **item.get("meta", {})}
+                records.append(record)
+                if status == "written":
+                    written.append({
+                        "path": str(path),
+                        "backup": result.get("backup") or "",
+                        "old_text": item.get("old_text"),
+                    })
+        except Exception as exc:  # noqa: BLE001
+            self._restore_title_nfos(written)
+            return None, [], f"更新 NFO 失败，已回滚全部已写 NFO：{exc}"
+        return records, written, ""
+
+    @_data_locked
+    def api_contract_title_decide(self, sub_id: str = "", key: str = "",
+                                  action: str = "", confirm: bool = False,
+                                  reason: str = "",
+                                  payload: dict = Body(default=None)) -> dict:
+        """大面积标题变更人工二选一：keep 保留现状 / adopt 采用新标题。"""
+        if payload:
+            sub_id = payload.get("sub_id", sub_id) or ""
+            key = payload.get("key", key) or ""
+            action = payload.get("action", action) or ""
+            reason = payload.get("reason", reason) or ""
+            if "confirm" in payload:
+                confirm = payload.get("confirm")
+        if not _strict_confirm(confirm):
+            return {"success": False,
+                    "message": ("需传 confirm=true 人工确认才能执行"
+                                "保留现状/采用新标题"),
+                    "data": None}
+        act = str(action or "").strip().lower()
+        if act not in ("keep", "adopt"):
+            return {"success": False,
+                    "message": "action 非法（仅支持 keep 或 adopt）",
+                    "data": None}
+        res, contract = self._resolve_contract_target(sub_id=sub_id, key=key)
+        if contract is None:
+            return {"success": False, "message": "契约不存在", "data": None}
+        drift_res = res if res is not None else {
+            "tmdb_id": contract.get("tmdb_id"),
+            "season": contract.get("season") or 1}
+        drift, _snaps, derr = self._contract_drift_status(
+            drift_res, contract, refresh=True)
+        if derr:
+            return {"success": False, "message": derr, "data": None}
+        gate = drift.get("title_gate") or {}
+        if not gate.get("mass"):
+            return {"success": False,
+                    "message": ("当前不属于大面积标题变更"
+                                f"（{gate.get('count', 0)}/{gate.get('total', 0)} 条，"
+                                f"阈值：{gate.get('threshold_text')}，"
+                                f"本契约需 ≥{gate.get('required')} 条）"),
+                    "data": {"title_gate": gate}}
+        ckey = self._contract_identity(contract, key or sub_id)
+        if act == "keep":
+            existing = self._title_ack_for(contract, res)
+            if (existing and gate.get("acknowledged")
+                    and existing.get("signature") == gate.get("signature")
+                    and str(existing.get("contract_version"))
+                    == str(contract.get("contract_version"))):
+                return {"success": True,
+                        "message": "已确认保留旧标题（幂等）",
+                        "data": {"action": "keep", "acknowledged": True,
+                                 "title_gate": gate, "ack": existing}}
+            ack = {
+                "contract_key": ckey,
+                "contract_version": contract.get("contract_version"),
+                "signature": gate.get("signature"),
+                "count": gate.get("count"),
+                "total": gate.get("total"),
+                "required": gate.get("required"),
+                "action": "keep",
+                "decided_at": int(time.time()),
+            }
+            self._save_title_ack(ckey, ack)
+            new_gate = dict(gate)
+            new_gate.update({"acknowledged": True, "ack": ack,
+                             "ack_stale": False})
+            return {"success": True,
+                    "message": (f"已确认保留旧标题（共 {gate.get('count')} 条"
+                                "标题差异不应用，契约与 NFO 保持不变）"),
+                    "data": {"action": "keep", "acknowledged": True,
+                             "title_gate": new_gate, "ack": ack}}
+        # adopt：仅当无其它结构性漂移才允许
+        others = [x for x in drift.get("structural") or []
+                  if isinstance(x, dict)
+                  and x.get("kind") != "mass_title_change"]
+        if others:
+            msg = ("存在其它结构性漂移，不能采用新标题："
+                   + "；".join(str(x.get("reason") or x.get("kind") or "")
+                              for x in others[:3]))
+            return {"success": False, "blocked": True, "message": msg,
+                    "data": {"drift": drift, "title_gate": gate}}
+        new_entries, changed, berr = canonical.build_adopted_title_entries(
+            contract, drift)
+        if berr:
+            return {"success": False, "message": berr, "data": None}
+        old_entries = list(contract.get("entries") or [])
+        old_by_eid = {str(e.get("tmdb_episode_id")): e for e in old_entries}
+        new_by_eid = {str(e.get("tmdb_episode_id")): e
+                      for e in new_entries or []}
+        pairs = []
+        for change in changed:
+            eid = str(change.get("tmdb_episode_id"))
+            pairs.append((old_by_eid.get(eid), new_by_eid.get(eid), change))
+        old_version = int(contract.get("contract_version") or 0)
+        new_contract, cerr = canonical.confirm_contract_version(
+            contract, new_entries, confirm=True,
+            reason=reason or (f"采用新标题（大面积标题变更 "
+                              f"{gate.get('count')} 条）"),
+            show=contract.get("show") or contract.get("title") or "",
+            year=contract.get("year") or "",
+            key=ckey, sub_id=contract.get("sub_id"),
+            tmdb_id=contract.get("tmdb_id"),
+            season=contract.get("season") or 1)
+        if not new_contract:
+            return {"success": False, "message": cerr, "data": None}
+        targets = self._collect_title_nfo_targets(drift_res, pairs)
+        records, written, nerr = self._write_title_nfo_targets(targets)
+        if nerr:
+            return {"success": False, "message": nerr, "data": None}
+        manifest_id = f"{int(time.time() * 1000)}-{ckey}"
+        manifest = {
+            "id": manifest_id,
+            "key": ckey,
+            "sub_id": contract.get("sub_id"),
+            "title": contract.get("show") or contract.get("title") or "",
+            "created_at": int(time.time()),
+            "old_contract_version": old_version,
+            "new_contract_version": new_contract.get("contract_version"),
+            "old_contract": json.loads(json.dumps(contract,
+                                                   ensure_ascii=False)),
+            "changes": changed,
+            "nfo": records,
+            "reason": reason or "",
+        }
+        old_store = self._contracts_store()
+        old_manifests = dict(self.get_data("contract_title_rollbacks") or {})
+        try:
+            self._save_contract(new_contract)
+            manifests = dict(old_manifests)
+            manifests[manifest_id] = manifest
+            trim = sorted(
+                manifests,
+                key=lambda k: (manifests[k].get("created_at") or 0, k))
+            for old_id in trim[:-20]:
+                manifests.pop(old_id, None)
+            self.save_data("contract_title_rollbacks", manifests)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.save_data("canonical_contracts", old_store)
+            except Exception as rollback_err:  # noqa: BLE001
+                logger.warning(
+                    f"综艺资源管理器：恢复旧契约版本失败 {rollback_err}")
+            self._restore_title_nfos(written)
+            return {"success": False,
+                    "message": f"保存契约/采用清单失败，已回滚：{exc}",
+                    "data": None}
+        self._clear_title_ack(ckey, contract)
+        return {"success": True,
+                "message": (f"已采用新标题：契约 v{old_version}→"
+                            f"v{new_contract.get('contract_version')}，"
+                            f"更新 {len([r for r in records if r.get('status') == 'written'])} 个锁定 NFO"
+                            "（未重命名/未移动媒体文件）"),
+                "data": {
+                    "action": "adopt",
+                    "manifest_id": manifest_id,
+                    "previous_version": old_version,
+                    "contract_version": new_contract.get("contract_version"),
+                    "confirmed_version": new_contract.get("confirmed_version"),
+                    "changed_count": len(changed),
+                    "changes": changed,
+                    "nfo": records,
+                    "nfo_written": len([r for r in records
+                                        if r.get("status") == "written"]),
+                    "contract": new_contract,
+                }}
+
+    @_data_locked
+    def api_contract_title_rollback(self, manifest_id: str = "",
+                                    confirm: bool = False,
+                                    payload: dict = Body(default=None)) -> dict:
+        """按 adopt manifest 回滚标题：版本只增 + 恢复 NFO 标题。"""
+        if payload:
+            manifest_id = payload.get("manifest_id", manifest_id) or ""
+            if "confirm" in payload:
+                confirm = payload.get("confirm")
+        if not _strict_confirm(confirm):
+            return {"success": False,
+                    "message": "需传 confirm=true 才能回滚标题采用",
+                    "data": None}
+        manifests = dict(self.get_data("contract_title_rollbacks") or {})
+        manifest = manifests.get(str(manifest_id or ""))
+        if not isinstance(manifest, dict):
+            return {"success": False, "message": "回滚清单不存在",
+                    "data": None}
+        if manifest.get("rolled_back_at"):
+            return {"success": True,
+                    "message": "该标题采用已回滚（幂等）",
+                    "data": {"manifest_id": manifest_id,
+                             "rolled_back_at": manifest.get("rolled_back_at"),
+                             "idempotent": True}}
+        ckey = str(manifest.get("key") or "")
+        store = self._contracts_store()
+        raw = store.get(ckey)
+        contract = canonical.normalize_contract(raw) if raw else None
+        if contract is None:
+            _res, contract = self._resolve_contract_target(
+                key=ckey, sub_id=str(manifest.get("sub_id") or ""))
+        if contract is None:
+            return {"success": False,
+                    "message": "当前契约不存在，无法回滚标题", "data": None}
+        old_contract = canonical.normalize_contract(
+            manifest.get("old_contract") or {})
+        old_by_eid = {str(e.get("tmdb_episode_id")): e
+                      for e in (old_contract or {}).get("entries") or []}
+        changes = list(manifest.get("changes") or [])
+        changed_eids = {str(c.get("tmdb_episode_id")) for c in changes}
+        cur_entries = list(contract.get("entries") or [])
+        new_entries = []
+        found = set()
+        for raw_entry in cur_entries:
+            entry = dict(raw_entry)
+            eid = str(entry.get("tmdb_episode_id"))
+            if eid in changed_eids and eid in old_by_eid:
+                entry["title"] = old_by_eid[eid].get("title") or ""
+                found.add(eid)
+            new_entries.append(entry)
+        if found != changed_eids:
+            return {"success": False,
+                    "message": "回滚清单中的部分条目在当前契约中不存在",
+                    "data": None}
+        old_version = int(contract.get("contract_version") or 0)
+        new_contract, cerr = canonical.confirm_contract_version(
+            contract, new_entries, confirm=True,
+            reason=f"回滚标题采用 manifest {manifest_id}",
+            show=contract.get("show") or contract.get("title") or "",
+            year=contract.get("year") or "",
+            key=ckey, sub_id=contract.get("sub_id"),
+            tmdb_id=contract.get("tmdb_id"),
+            season=contract.get("season") or 1)
+        if not new_contract:
+            return {"success": False, "message": cerr, "data": None}
+        targets: dict[str, dict] = {}
+        for record in manifest.get("nfo") or []:
+            if not isinstance(record, dict):
+                continue
+            eid = str(record.get("tmdb_episode_id") or "")
+            old_entry = old_by_eid.get(eid)
+            path_text = str(record.get("path") or "")
+            if not old_entry or not path_text:
+                continue
+            try:
+                path = Path(path_text)
+                if not path.is_file():
+                    continue
+                targets[str(path.resolve())] = {
+                    "path": path, "old_entry": None,
+                    "new_entry": old_entry,
+                    "meta": {"tmdb_episode_id": eid,
+                             "old_title": (record.get("new_title") or ""),
+                             "new_title": (record.get("old_title") or "")},
+                }
+            except (OSError, ValueError):
+                continue
+        records, written, nerr = self._write_title_nfo_targets(targets)
+        if nerr:
+            return {"success": False, "message": nerr, "data": None}
+        old_store = self._contracts_store()
+        try:
+            self._save_contract(new_contract)
+            manifests = dict(self.get_data("contract_title_rollbacks") or {})
+            saved = dict(manifest)
+            saved["rolled_back_at"] = int(time.time())
+            saved["rollback_contract_version"] = new_contract.get(
+                "contract_version")
+            saved["rollback_nfo"] = records
+            manifests[str(manifest_id)] = saved
+            self.save_data("contract_title_rollbacks", manifests)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.save_data("canonical_contracts", old_store)
+            except Exception as rollback_err:  # noqa: BLE001
+                logger.warning(
+                    f"综艺资源管理器：恢复契约失败 {rollback_err}")
+            self._restore_title_nfos(written)
+            return {"success": False,
+                    "message": f"保存回滚结果失败，已恢复：{exc}",
+                    "data": None}
+        self._clear_title_ack(ckey, contract)
+        return {"success": True,
+                "message": (f"已回滚标题采用：契约 v{old_version}→"
+                            f"v{new_contract.get('contract_version')}，"
+                            f"恢复 {len([r for r in records if r.get('status') == 'written'])} 个 NFO"),
+                "data": {
+                    "manifest_id": manifest_id,
+                    "previous_version": old_version,
+                    "contract_version": new_contract.get("contract_version"),
+                    "confirmed_version": new_contract.get("confirmed_version"),
+                    "contract": new_contract,
+                    "nfo": records,
+                    "nfo_written": len([r for r in records
+                                        if r.get("status") == "written"]),
+                }}
 
     def api_staging(self, sub_id: str = "", key: str = "",
                     payload: dict = Body(default=None)) -> dict:
@@ -4377,13 +4878,25 @@ class VarietyResourceManager(_PluginBase):
                     drift_color = None
                     low_risk_count = 0
                     drift = None
+                    gate = {}
                 else:
-                    drift = canonical.detect_drift(contract, snaps)
+                    drift = canonical.detect_drift(
+                        contract, snaps,
+                        title_ack=self._title_ack_for(contract, res))
+                    gate = drift.get("title_gate") or {}
                     blocked = bool(drift.get("detected"))
-                    drift_state = "熔断中" if blocked else "正常"
+                    mass_ack = bool(gate.get("mass")
+                                    and gate.get("acknowledged"))
+                    if blocked:
+                        drift_state = "熔断中"
+                    elif mass_ack:
+                        drift_state = "已确认保留旧标题"
+                    else:
+                        drift_state = "正常"
                     drift_reason = (canonical.drift_block_reason(drift)
                                     if blocked else "")
-                    drift_color = "error" if blocked else "success"
+                    drift_color = ("error" if blocked
+                                   else ("info" if mass_ack else "success"))
                     low_risk_count = len(drift.get("low_risk") or [])
 
                 ids = {ckey}
@@ -4440,6 +4953,72 @@ class VarietyResourceManager(_PluginBase):
                                   "text-caption"
                                   + (" text-error" if drift_color == "error"
                                      else " text-medium-emphasis")))
+                if gate.get("mass"):
+                    changes = list(gate.get("changes") or [])
+                    if not gate.get("acknowledged"):
+                        detail.append(alert(
+                            f"大面积标题变更：{gate.get('count')}/"
+                            f"{gate.get('total')} 条标题发生变化（阈值："
+                            f"{gate.get('threshold_text')}，本契约需 "
+                            f"≥{gate.get('required')} 条，占比 "
+                            f"{gate.get('ratio_pct')}%）。请人工二选一："
+                            "「保留现状」不改契约/NFO；「采用新标题」升契约"
+                            "版本并更新已存在的锁定 NFO，不重命名/不移动文件。",
+                            "warning"))
+                        for change in changes[:5]:
+                            try:
+                                sn = int(change.get("season") or 0)
+                                ep = int(change.get("episode") or 0)
+                            except (TypeError, ValueError):
+                                sn = ep = 0
+                            detail.append(div([span(
+                                f"S{sn:02d}E{ep:02d}："
+                                f"{change.get('contract_title') or '—'}"
+                                f" → {change.get('tmdb_title') or '—'}")],
+                                "text-caption"))
+                        if len(changes) > 5:
+                            detail.append(div([span(
+                                f"…其余 {len(changes) - 5} 条（共 "
+                                f"{len(changes)} 条）")],
+                                "text-caption text-medium-emphasis"))
+                        detail.append(div([
+                            api_btn(
+                                "保留现状", "/contract/title/decide",
+                                {"key": ckey, "action": "keep",
+                                 "confirm": True},
+                                color="secondary",
+                                extra_props={
+                                    "prepend-icon": "mdi-lock-outline"}),
+                            api_btn(
+                                "采用新标题（升契约版本并更新锁定 NFO，"
+                                "不重命名文件）",
+                                "/contract/title/decide",
+                                {"key": ckey, "action": "adopt",
+                                 "confirm": True},
+                                color="warning",
+                                extra_props={
+                                    "prepend-icon":
+                                        "mdi-check-decagram-outline"}),
+                        ], "mt-1"))
+                    else:
+                        ack_info = gate.get("ack") or {}
+                        decided = _fmt_local_ts(ack_info.get("decided_at"))
+                        detail.append(alert(
+                            f"已确认保留旧标题（{decided} 确认）：契约与 "
+                            "NFO 保持现状；TMDB 标题集合再次变化或契约版本"
+                            "变更后会重新提示。", "info"))
+                        detail.append(div([
+                            api_btn(
+                                "改用新标题（升契约版本并更新锁定 NFO，"
+                                "不重命名文件）",
+                                "/contract/title/decide",
+                                {"key": ckey, "action": "adopt",
+                                 "confirm": True},
+                                color="warning",
+                                extra_props={
+                                    "prepend-icon":
+                                        "mdi-check-decagram-outline"}),
+                        ], "mt-1"))
                 detail.append(div([span(
                     f"staging 待处理：{staging_pending} 条")],
                     "text-caption text-medium-emphasis"))
@@ -4531,8 +5110,10 @@ class VarietyResourceManager(_PluginBase):
 
             if contract_panels:
                 contract_body = [
-                    div([span("只读视图：契约版本/确认状态、缓存 TMDB 漂移与低风险"
-                              "差异、staging 待处理；不触发联网、不写契约、不移动文件。")],
+                    div([span("呈现契约版本/确认状态、缓存 TMDB 漂移与低风险"
+                              "差异、staging 待处理；默认只读，不发网络请求、"
+                              "不写契约、不移动文件。仅大面积标题变更时提供"
+                              "「保留现状 / 采用新标题」人工确认按钮。")],
                         "text-caption text-medium-emphasis mb-2"),
                     {"component": "VExpansionPanels",
                      "props": {"variant": "accordion"},
