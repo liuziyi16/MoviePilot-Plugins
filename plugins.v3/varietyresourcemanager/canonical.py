@@ -594,10 +594,16 @@ def drift_block_reason(drift: dict) -> str:
 
 
 # ---------- 契约查找 / 映射 ----------
-def contract_lookup(contract: Optional[dict], content_season=None,
-                    period=None, part=None, kind=None) -> Optional[dict]:
-    """按内容键查契约条目；多义/无命中返回 None（不猜号）。"""
-    contract = normalize_contract(contract) if contract else None
+def _kind_matches(ck_kind: str, kind: str, *, fuzzy: bool) -> bool:
+    """内容类型匹配：先精确；兼容时只要一方包含另一方即可。"""
+    if not fuzzy:
+        return ck_kind == kind
+    return bool(ck_kind and kind and (ck_kind in kind or kind in ck_kind))
+
+
+def _contract_lookup_pass(contract: Optional[dict], content_season=None,
+                          period=None, part=None, kind=None, *,
+                          fuzzy: bool = False) -> Optional[dict]:
     if not contract or period is None:
         return None
     hits = []
@@ -607,13 +613,31 @@ def contract_lookup(contract: Optional[dict], content_season=None,
             continue
         if (ck_part or "") != (part or ""):
             continue
-        if ck_kind != (kind or KIND_MAIN):
+        if not _kind_matches(ck_kind, kind or KIND_MAIN, fuzzy=fuzzy):
             continue
         if content_season is not None and ck_s is not None \
                 and int(ck_s) != int(content_season):
             continue
         hits.append(entry)
     return hits[0] if len(hits) == 1 else None
+
+
+def contract_lookup(contract: Optional[dict], content_season=None,
+                    period=None, part=None, kind=None) -> Optional[dict]:
+    """按内容键查契约条目；多义/无命中返回 None（不猜号）。
+
+    先精确匹配类型；无精确命中时按「包含」兼容（如文件解析出「特辑」，
+    契约类型为「花絮特辑」），仍要求完整内容键唯一命中才返回。
+    """
+    contract = normalize_contract(contract) if contract else None
+    if not contract or period is None:
+        return None
+    exact = _contract_lookup_pass(
+        contract, content_season, period, part, kind, fuzzy=False)
+    if exact is not None:
+        return exact
+    return _contract_lookup_pass(
+        contract, content_season, period, part, kind, fuzzy=True)
 
 
 def fetch_contract_content_candidates(contract: Optional[dict],
@@ -623,10 +647,14 @@ def fetch_contract_content_candidates(contract: Optional[dict],
     contract = normalize_contract(contract) if contract else None
     if not contract or period is None:
         return []
-    return [entry for entry in contract.get("entries") or []
-            if _entry_content_tuple(entry)[1] == int(period)
-            and (_entry_content_tuple(entry)[2] or "") == (part or "")
-            and _entry_content_tuple(entry)[3] == (kind or KIND_MAIN)]
+    def _fetch(*, fuzzy: bool) -> list[dict]:
+        return [entry for entry in contract.get("entries") or []
+                if _entry_content_tuple(entry)[1] == int(period)
+                and (_entry_content_tuple(entry)[2] or "") == (part or "")
+                and _kind_matches(_entry_content_tuple(entry)[3],
+                                  kind or KIND_MAIN, fuzzy=fuzzy)]
+    exact = _fetch(fuzzy=False)
+    return exact if exact else _fetch(fuzzy=True)
 
 
 def contract_episode_map(contract: Optional[dict],
