@@ -106,6 +106,25 @@ def _strict_confirm(value: Any) -> bool:
     return False
 
 
+def _tmdb_image_url(still_path: str) -> str:
+    """把 TMDB still_path 转成可下载地址（优先走 MP 运行时 TMDB_IMAGE_URL）。"""
+    still = (still_path or "").strip()
+    if not still:
+        return ""
+    if still.startswith(("http://", "https://")):
+        return still
+    try:
+        from app.runtime.settings import get_runtime_setting
+        builder = get_runtime_setting("TMDB_IMAGE_URL")
+        url = builder(still) if callable(builder) else ""
+        if isinstance(url, str) and url.startswith(("http://", "https://")):
+            return url
+    except Exception:  # noqa: BLE001
+        pass
+    return "https://image.tmdb.org/t/p/original" + (
+        still if still.startswith("/") else "/" + still)
+
+
 def _is_new_manage_form(config: dict) -> bool:
     """v1.5.2 资源管理表单标记：双搜索框字段存在即新表单。
 
@@ -212,7 +231,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.16.0"
+    plugin_version = "1.17.0"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -1203,6 +1222,10 @@ class VarietyResourceManager(_PluginBase):
             except Exception as err:  # noqa: BLE001
                 logger.error(f"综艺资源管理器：整理阶段失败 {err}")
                 self._emit("error", None, "整理阶段失败", str(err))
+            try:
+                self._backfill_contract_images(records)
+            except Exception as err:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：契约补图检查失败 {err}")
             self._emit("run", None, "运行一轮完成",
                        f"资源 {run_stats['resources']} 个 · 候选 {run_stats['candidates']} 项 · "
                        f"新下载 {run_stats['downloaded_new']} · 待确认 {run_stats['pending_new']} · "
@@ -1770,6 +1793,162 @@ class VarietyResourceManager(_PluginBase):
             logger.warning(f"综艺资源管理器：入库通知发送失败 {err}")
 
     # ---------- qB 直连（绕开 MP 下载链/历史） ----------
+    def _contract_image_target(self, video: Path) -> Path:
+        """受管单集图片目标：已有 .jpg / -thumb.jpg 视为已有图。"""
+        for cand in (video.with_suffix(".jpg"),
+                     video.with_name(video.stem + "-thumb.jpg")):
+            if cand.is_file():
+                return cand
+        return video.with_suffix(".jpg")
+
+    def _refresh_contract_still(self, entry: dict, tmdb_id: str) -> str:
+        """快照 still_path 缺失/失效时，查单片 TMDB 单集详情并缓存最新 still。"""
+        eid = entry.get("tmdb_episode_id")
+        if eid is None:
+            return ""
+        key = str(eid)
+        try:
+            from app.modules.themoviedb.tmdbapi import TmdbApi
+            detail = TmdbApi().get_tv_episode_detail(
+                int(tmdb_id), int(entry.get("season") or 0),
+                int(entry.get("episode") or 0)) or {}
+            still = str(detail.get("still_path") or "").strip()
+        except Exception as err:  # noqa: BLE001
+            logger.warning(
+                f"综艺资源管理器：刷新单集剧照失败 {entry.get('title')} {err}")
+            return ""
+        if still:
+            stills = dict(self.get_data("contract_stills") or {})
+            stills[key] = still
+            try:
+                self.save_data("contract_stills", stills)
+            except Exception as err:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：保存单集剧照缓存失败 {err}")
+        return still
+
+    def _resolve_contract_still(self, entry: dict, tmdb_id: str) -> str:
+        """契约单集剧照解析：缓存/快照优先，空占位值允许刷新覆盖。"""
+        eid = entry.get("tmdb_episode_id")
+        if eid is None:
+            return ""
+        cached = str((self.get_data("contract_stills") or {})
+                     .get(str(eid)) or "").strip()
+        if cached:
+            return cached
+        snaps = self.get_data("tmdb_snapshots") or {}
+        img = canonical.precise_image_lookup(snaps, entry)
+        still = str((img or {}).get("still_path") or "").strip()
+        if still:
+            is_remote = still.startswith(("http://", "https://"))
+            if is_remote or Path(still).is_file():
+                return still
+        return self._refresh_contract_still(entry, tmdb_id)
+
+    def _ensure_contract_image(self, video: Path, entry: dict,
+                               tmdb_id: str) -> bool:
+        """缺图/标记为占位图时补下载；已有正式图默认不覆盖。
+
+        占位图登记在插件数据 image_placeholders（路径 -> true）；没有实体占位图
+        时 Emby 默认灰底不是文件，真图到位后直接写入 <base>.jpg。
+        """
+        if not video.exists():
+            return False
+        target = self._contract_image_target(video)
+        placeholders = dict(self.get_data("image_placeholders") or {})
+        if target.is_file() and str(target) not in placeholders:
+            return False
+        still = self._resolve_contract_still(entry, tmdb_id)
+        retry = dict(self.get_data("contract_image_retry") or {})
+        if not still:
+            retry[str(target)] = int(time.time())
+            try:
+                self.save_data("contract_image_retry", retry)
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        try:
+            if still.startswith(("http://", "https://")):
+                uri = still
+            else:
+                src = Path(still)
+                if src.is_file():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(src.read_bytes())
+                    uri = ""
+                else:
+                    uri = _tmdb_image_url(still)
+            if uri:
+                import urllib.request as _uq
+                req = _uq.Request(
+                    uri, headers={"User-Agent": "VarietyResourceManager/1.17"})
+                with _uq.urlopen(req, timeout=40) as resp:
+                    data = resp.read(20 * 1024 * 1024)
+                    if getattr(resp, "status", 200) != 200:
+                        raise OSError(f"HTTP {getattr(resp, 'status', '?')}")
+                if not data:
+                    raise OSError("empty image response")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(target.name + ".part")
+                tmp.write_bytes(data)
+                os.replace(tmp, target)
+            retry.pop(str(target), None)
+            placeholders.pop(str(target), None)
+            self.save_data("contract_image_retry", retry)
+            self.save_data("image_placeholders", placeholders)
+            logger.info(f"综艺资源管理器：已按契约补图 {target}")
+            return True
+        except Exception as err:  # noqa: BLE001
+            retry[str(target)] = int(time.time())
+            try:
+                self.save_data("contract_image_retry", retry)
+            except Exception:  # noqa: BLE001
+                pass
+            logger.warning(f"综艺资源管理器：按契约补图失败 {target} {err}")
+            return False
+
+    def _backfill_contract_images(self, records: dict) -> int:
+        """v1.17.0：已入库契约记录缺图/占位图按天重试，拿到 TMDB 真图后覆盖。"""
+        retry = self.get_data("contract_image_retry") or {}
+        now = int(time.time())
+        due = []
+        for record in records.values():
+            if record.get("status") != "organized":
+                continue
+            contract = self._contract_for_resource(
+                {"sub_id": record.get("sub_id"), "key": record.get("key")})
+            if contract is None:
+                continue
+            for f in record.get("files") or []:
+                dst = str(f.get("dst") or "").strip()
+                if not dst:
+                    continue
+                entry = (canonical.resolve_by_rel_path(contract, dst)
+                         if hasattr(canonical, "resolve_by_rel_path") else None)
+                if entry is None and f.get("content_key"):
+                    ck = list(f.get("content_key") or [])
+                    if len(ck) >= 4:
+                        entry = canonical.contract_lookup(
+                            contract, ck[0], ck[1], ck[2], ck[3])
+                if entry is None or entry.get("tmdb_episode_id") is None:
+                    continue
+                video = Path(dst)
+                if not video.exists():
+                    continue
+                target = self._contract_image_target(video)
+                placeholders = self.get_data("image_placeholders") or {}
+                if target.is_file() and str(target) not in (placeholders or {}):
+                    continue
+                if now - int(retry.get(str(target)) or 0) < 86400:
+                    continue
+                due.append(record)
+                break
+        for record in due[:20]:
+            try:
+                self._scrape_and_refresh(record)
+            except Exception as err:  # noqa: BLE001
+                logger.warning(f"综艺资源管理器：补图重试失败 {err}")
+        return len(due[:20])
+
     def _scrape_and_refresh(self, record: dict) -> None:
         """v1.5.4：入库成功后，用 MP 内核对 files[].dst 写精确 TMDB nfo，
         再按配置刷新 Emby 同剧同季同集全部版本（mkv+strm）。
@@ -1820,10 +1999,13 @@ class VarietyResourceManager(_PluginBase):
                     sig = _hl.sha256((dst + "|" + tmdb_id + "|cv"
                                       + str(contract.get("contract_version")))
                                      .encode("utf-8")).hexdigest()[:16]
-                    if done.get(sig):
-                        continue
                     if not p.exists():
                         logger.warning(f"综艺资源管理器：刮削目标不存在 {dst}")
+                        continue
+                    if done.get(sig):
+                        # v1.17.0：NFO 已写不重复写，但仍检查缺图/占位图是否可补
+                        if self._ensure_contract_image(p, entry, tmdb_id):
+                            scraped_paths.append(dst)
                         continue
                     nfo = p.with_suffix(".nfo")
                     nfo_result = canonical.write_locked_nfo(nfo, entry)
@@ -1831,19 +2013,7 @@ class VarietyResourceManager(_PluginBase):
                         logger.warning(
                             f"综艺资源管理器：NFO 保留原文跳过写入 {nfo} "
                             f"{nfo_result.get('error', '')}")
-                    snaps = self.get_data("tmdb_snapshots") or {}
-                    img = canonical.precise_image_lookup(snaps, entry)
-                    if img and img.get("still_path"):
-                        still = str(img["still_path"])
-                        if not still.startswith(("http://", "https://")):
-                            sp = _Path(still)
-                            jpg = p.with_suffix(".jpg")
-                            if sp.is_file() and not jpg.exists():
-                                try:
-                                    jpg.write_bytes(sp.read_bytes())
-                                except OSError as err2:
-                                    logger.warning(
-                                        f"综艺资源管理器：精确补图失败 {jpg} {err2}")
+                    self._ensure_contract_image(p, entry, tmdb_id)
                     done[sig] = True
                     scraped_paths.append(dst)
                     if nfo_result.get("status") == "written":

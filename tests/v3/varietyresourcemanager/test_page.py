@@ -293,7 +293,7 @@ def test_version_consistent_everywhere():
     # plugin_version / package.v3.json 一致，history 降序且首项即当前版本
     mod = _load_plugin()
     version = mod.VarietyResourceManager.plugin_version
-    assert version == "1.16.0"
+    assert version == "1.17.0"
     entry = json.loads((ROOT / "package.v3.json").read_text())[
         "VarietyResourceManager"]
     assert entry["version"] == version
