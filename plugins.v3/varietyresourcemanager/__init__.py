@@ -70,7 +70,10 @@ from .core import (DEFAULT_EXCLUDE, DEFAULT_INCLUDE, KEYWORD_PRESETS,
                    parse_description_components, component_label,
                    component_kind, resolve_pack_components,
                    pack_components_all_present, content_intent_key,
-                   filter_s0_episodes)
+                   filter_s0_episodes, RESOLUTION_OPTIONS, RESOLUTION_LABELS,
+                   normalize_resolution, extract_subscription_rules,
+                   build_subscription_filter_params,
+                   subscription_rules_pass)
 from .qb import (QbClient, magnet_hash, torrent_hash,
                  validate_torrent_bytes)
 from .reconcile import (DEFAULT_FILENAME_FMT, apply_rename_plan,
@@ -231,7 +234,7 @@ class VarietyResourceManager(_PluginBase):
     plugin_name = "综艺资源管理器"
     plugin_desc = "接管综艺加更/花絮/预告等衍生内容：搜索、下载、按 TMDB Season 0 硬链接入库。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.17.0"
+    plugin_version = "1.18.0"
     plugin_author = "liuziyi16"
     author_url = "https://github.com/liuziyi16"
     plugin_config_prefix = "varietyresourcemanager_"
@@ -785,6 +788,7 @@ class VarietyResourceManager(_PluginBase):
                     "keyword": getattr(sub, "keyword", "") or "",
                     "tmdb_id": tmdb_id,
                     "sites": getattr(sub, "sites", None) or None,
+                    "sub_rules": extract_subscription_rules(sub),
                     "downloader": getattr(sub, "downloader", "") or ""}
         except Exception as err:  # noqa: BLE001
             logger.warning(f"综艺资源管理器：读取订阅失败 {err}")
@@ -826,7 +830,7 @@ class VarietyResourceManager(_PluginBase):
                     resources = synced if synced is not None else \
                         apply_form_values(resources, config)
                 self._maybe_add_resource(config, resources, subs)
-        # 刷新订阅源资源的标题/季/tmdb（保留用户规则）
+        # 刷新订阅源资源的标题/季/tmdb 与订阅规则快照（保留用户规则/清晰度）
         for r in resources:
             if r["source"] == "sub" and r["sub_id"] in subs:
                 info = subs[r["sub_id"]]
@@ -834,6 +838,7 @@ class VarietyResourceManager(_PluginBase):
                 r["year"] = info["year"] or r["year"]
                 r["tmdb_id"] = info["tmdb_id"] or r["tmdb_id"]
                 r["sites"] = info["sites"]
+                r["sub_rules"] = info.get("sub_rules") or r.get("sub_rules") or {}
                 if not r["downloader"]:
                     r["downloader"] = info["downloader"]
         # v1.8.0：入库根目录以配置页全局项为准，不再把全局值复制进每个资源。
@@ -1256,7 +1261,10 @@ class VarietyResourceManager(_PluginBase):
         from app.chain.search import SearchChain
         stats = {"candidates": 0, "related": 0, "matched": 0,
                  "downloaded_new": 0, "pending_new": 0, "exists": 0,
-                 "failed": 0, "keywords": list(res["include"])}
+                 "failed": 0, "rules_skipped": 0,
+                 "keywords": list(res["include"])}
+        rule_params = build_subscription_filter_params(res)
+        rule_groups = list((res.get("sub_rules") or {}).get("filter_groups") or [])
         base_keyword = res["keyword"] or res["title"]
         # v1.9.2：站点对「第4季」这种阿拉伯数字搜索常 0 条（实测彩虹岛），
         # 先搜中文数字「第四季」，空了再退阿拉伯数字
@@ -1281,7 +1289,7 @@ class VarietyResourceManager(_PluginBase):
             try:
                 return SearchChain().search_by_title(
                     title=query, sites=res.get("sites") or None,
-                    mtype=MediaType.TV, rule_groups=[]) or []
+                    mtype=MediaType.TV, rule_groups=rule_groups or []) or []
             except Exception as err:  # noqa: BLE001
                 logger.warning(
                     f"综艺资源管理器：{res.get('title')} 搜索 {query} 失败 {err}")
@@ -1352,6 +1360,10 @@ class VarietyResourceManager(_PluginBase):
                 continue
             stats["related"] += 1
             if not match_include_exclude(text, res["include"], res["exclude"]):
+                continue
+            # v1.18.0：按订阅规则（包含/排除/质量/特效/音频）与本资源清晰度筛选
+            if not subscription_rules_pass(torrent, rule_params):
+                stats["rules_skipped"] += 1
                 continue
             info = parse_extra(torrent.title or "", torrent.description or "")
             if info.season is None:
@@ -3411,6 +3423,7 @@ class VarietyResourceManager(_PluginBase):
                             keyword: Optional[str] = None,
                             include: Optional[str] = None,
                             exclude: Optional[str] = None,
+                            resolution: Optional[str] = None,
                             library_dir: Optional[str] = None,
                             download_dir: Optional[str] = None,
                             payload: dict = Body(default=None)) -> dict:
@@ -3426,6 +3439,7 @@ class VarietyResourceManager(_PluginBase):
             if "keyword" in payload: keyword = payload["keyword"]
             if "include" in payload: include = payload["include"]
             if "exclude" in payload: exclude = payload["exclude"]
+            if "resolution" in payload: resolution = payload["resolution"]
             if "library_dir" in payload: library_dir = payload["library_dir"]
             if "download_dir" in payload: download_dir = payload["download_dir"]
         for i, res in enumerate(self._resources):
@@ -3441,6 +3455,8 @@ class VarietyResourceManager(_PluginBase):
                     updated["include"] = include
                 if exclude is not None:
                     updated["exclude"] = exclude
+                if resolution is not None:
+                    updated["resolution"] = normalize_resolution(resolution)
                 if library_dir is not None:
                     updated["library_dir"] = library_dir
                 if download_dir is not None:
@@ -5096,6 +5112,36 @@ class VarietyResourceManager(_PluginBase):
                           "综艺跨季时改这里。")],
                     "text-caption text-medium-emphasis"),
             ]
+            cur_resolution = normalize_resolution(res.get("resolution"))
+            res_btns = []
+            for value in RESOLUTION_OPTIONS:
+                selected = cur_resolution == value
+                res_btns.append(api_btn(
+                    ("✓ " if selected else "") + RESOLUTION_LABELS.get(value, value),
+                    "/resources/update",
+                    {"key": res["key"], "resolution": value},
+                    color="primary" if selected else None,
+                    variant="flat" if selected else "outlined"))
+            body.append(div([span(
+                "清晰度（点击切换并保存；默认 2160p；"
+                "自动=跟随订阅规则、不额外限制清晰度）")],
+                "text-caption text-medium-emphasis mt-2"))
+            body.append(div(res_btns))
+            sub_rules = res.get("sub_rules") or {}
+            if sub_rules:
+                rule_bits = []
+                if sub_rules.get("filter_groups"):
+                    rule_bits.append("过滤组 " + ", ".join(sub_rules["filter_groups"]))
+                for field_key, label in (
+                        ("include", "包含"), ("exclude", "排除"),
+                        ("quality", "质量"), ("effect", "特效"),
+                        ("resolution", "订阅分辨率")):
+                    if sub_rules.get(field_key):
+                        rule_bits.append(f"{label} {sub_rules[field_key]}")
+                if rule_bits:
+                    body.append(div([span(
+                        "已继承订阅规则：" + "；".join(rule_bits))],
+                        "text-caption text-medium-emphasis mt-1"))
             body += kw_toggle_row(res, "include", "包含关键字",
                                   "success")
             body += kw_toggle_row(res, "exclude", "排除关键字",
@@ -5209,6 +5255,8 @@ class VarietyResourceManager(_PluginBase):
 
         rules_body = [
             alert("资源配置规则点击即保存生效，下一轮运行按新规则执行。"
+                  "搜索候选会按继承的订阅规则（包含/排除、质量、特效、过滤规则组等）"
+                  "与本资源清晰度筛选；清晰度默认 2160p。"
                   "搜索词默认用剧名；下载/入库目录在「设置」页全局配置，"
                   "每剧自动建同名子目录。", "info"),
             div([span("添加管理资源")], "text-subtitle-2 mb-2"),
@@ -5249,6 +5297,7 @@ class VarietyResourceManager(_PluginBase):
                              div([span(
                                  f"{'订阅' if res['source'] == 'sub' else '手动'}"
                                  f" · {'启用' if res['enabled'] else '停用'}"
+                                 f" · 清晰度 {RESOLUTION_LABELS.get(normalize_resolution(res.get('resolution')), '2160p')}"
                                  f" · 已入库 {stat.get('organized', 0)}/"
                                  f"{stat.get('total', 0)}")],
                                  "text-caption text-medium-emphasis")]}]})

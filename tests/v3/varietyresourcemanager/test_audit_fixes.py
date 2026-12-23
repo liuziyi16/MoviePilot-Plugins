@@ -297,7 +297,7 @@ def _make_plugin(tmp_path, search_contexts=None, specials=None):
         "key": "sub35", "source": "sub", "sub_id": 35, "tmdb_id": 231620,
         "title": "现在就出发", "year": "2023", "season": 4,
         "include": ["加更", "还有加更", "花絮"], "exclude": ["纯享"],
-        "enabled": True}]
+        "resolution": "auto", "enabled": True}]
     plugin._tv_subscribes = lambda: []
     plugin._subs_by_id = lambda: ({35: {
         "title": "现在就出发", "year": "2023", "season": 4,

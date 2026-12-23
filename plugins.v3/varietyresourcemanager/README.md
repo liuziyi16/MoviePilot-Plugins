@@ -2,7 +2,12 @@
 
 MP 订阅只认 SxxExx 正片；本插件接管综艺衍生内容（加更/还有加更/花絮/预告/先导片等）。
 
-## v1.17.0 更新（当前）
+## v1.18.0 更新（当前）
+- **按订阅规则筛选候选**：从 MP 订阅同步 `include/exclude/quality/resolution/effect/audio_* /min_*` 与 `filter_groups` 规则快照，搜索时把 `filter_groups` 传给 `SearchChain.search_by_title`，候选阶段再按订阅的包含/排除/质量/特效/音频规则过滤（复用 MP `TorrentHelper` 语义；测试环境无宿主模块时使用本地等效兜底）。不符合规则的候选计入 `rules_skipped`，无下载原因会明确提示。
+- **每资源清晰度，默认 2160p**：新增资源字段 `resolution`（`2160p`/`1080p`/`720p`/`auto`，缺省 2160p），`auto` 表示不覆盖订阅规则。候选按所选清晰度硬过滤：1080p 先出但未配 2160p 时不会提前下载，等 2160p 出现；数据页资源配置面板新增清晰度按钮，`/resources/update` 支持 `resolution`。
+- **订阅规则/清晰度 UI 展示**：资源面板显示已继承的订阅规则（过滤组/包含/排除/质量/特效/订阅分辨率），左侧资源列表显示当前清晰度。
+
+## v1.17.0 更新
 - **契约集剧照缺失/占位时可后续覆盖**：契约分支不再只读 `tmdb_snapshots` 缓存中的本地图路径；当快照 `still_path` 为空、失效或对应文件不存在时，按 `tmdb_episode_id` 查询 TMDB 单集详情刷新 still 并缓存到 `contract_stills`，把远程 TMDB 剧照下载为 `<base>.jpg`（不再只复制本机文件，也不要求 MP 刮削链）。已有正式图片仍默认保护不覆盖；`image_placeholders` 中登记的占位图路径允许在拿到真图后覆盖并移除登记。
 - **已入库缺图按天重试**：每轮运行在整理阶段后扫描已入库契约记录，缺图/占位图记录最多每天重试一次（`contract_image_retry` 记录上次失败时间），拿到 TMDB 图后补写并刷新 Emby；单轮最多 20 条，失败不影响主流程。
 

@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import socket
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -1013,6 +1014,128 @@ KEYWORD_PRESETS = ["加更", "还有加更", "特别加更", "花絮特辑", "�
                    "预告", "先导片", "先导", "纯享", "抢鲜", "特辑",
                    "Plus", "Pure"]
 
+# ---------- 订阅规则 / 清晰度筛选（v1.18.0） ----------
+RESOLUTION_OPTIONS = ("2160p", "1080p", "720p", "auto")
+RESOLUTION_LABELS = {"2160p": "2160p", "1080p": "1080p",
+                     "720p": "720p", "auto": "自动"}
+_RESOLUTION_FILTER_PATTERNS = {
+    "2160p": r"4K|2160p|x2160",
+    "1080p": r"1080[pi]|x1080",
+    "720p": r"720[pi]|x720",
+}
+SUB_RULE_KEYS = ("include", "exclude", "quality", "resolution", "effect",
+                 "audio_quality", "audio_format", "min_bitrate",
+                 "min_bit_depth", "min_sample_rate")
+
+
+def normalize_resolution(value) -> str:
+    """资源清晰度归一：默认 2160p；auto 表示不覆盖订阅规则。"""
+    if value is None:
+        return "2160p"
+    text = str(value).strip().lower()
+    if not text:
+        return "2160p"
+    if text in ("auto", "自动", "any", "任意"):
+        return "auto"
+    if text in ("2160p", "2160", "4k", "uhd", "x2160"):
+        return "2160p"
+    if text in ("1080p", "1080", "1080i", "x1080"):
+        return "1080p"
+    if text in ("720p", "720", "720i", "x720"):
+        return "720p"
+    return "2160p"
+
+
+def extract_subscription_rules(source) -> dict:
+    """从 MP 订阅对象/字典提取可用于种子筛选的规则快照。
+
+    只保留筛选相关字段；filter_groups 单独保留用于搜索阶段的优先级规则。
+    """
+    if not source:
+        return {}
+    get = source.get if isinstance(source, dict) else \
+        (lambda key: getattr(source, key, None))
+    rules = {}
+    for key in SUB_RULE_KEYS:
+        value = get(key)
+        if value not in (None, "", []):
+            rules[key] = value
+    groups = get("filter_groups")
+    if isinstance(groups, str):
+        text = groups.strip()
+        if text:
+            try:
+                parsed = json.loads(text)
+                groups = parsed if isinstance(parsed, list) else [text]
+            except (ValueError, TypeError):
+                groups = [text]
+    if isinstance(groups, (list, tuple)):
+        cleaned = [str(item) for item in groups if str(item).strip()]
+        if cleaned:
+            rules["filter_groups"] = cleaned
+    return rules
+
+
+def build_subscription_filter_params(resource: dict) -> dict:
+    """由资源继承的订阅规则 + 本资源清晰度构造种子过滤参数。"""
+    rules = resource.get("sub_rules") or {}
+    params = {}
+    for key in SUB_RULE_KEYS:
+        value = rules.get(key) if isinstance(rules, dict) else None
+        if value not in (None, "", []):
+            params[key] = value
+    preferred = normalize_resolution(resource.get("resolution"))
+    if preferred != "auto":
+        params["resolution"] = _RESOLUTION_FILTER_PATTERNS[preferred]
+    return params
+
+
+def _fallback_subscription_rules_pass(torrent, params: dict) -> bool:
+    """无 MP 依赖时的规则判定（字段语义对齐 TorrentHelper）。"""
+    title = str(getattr(torrent, "title", "") or "")
+    description = str(getattr(torrent, "description", "") or "")
+    labels = getattr(torrent, "labels", None) or []
+    volume = str(getattr(torrent, "volume_factor", "") or "")
+    content = f"{title} {description} {' '.join(str(x) for x in labels)} {volume}"
+    for key, expected, subject in (
+        ("include", True, content), ("exclude", False, content),
+        ("quality", True, title), ("resolution", True, title),
+        ("effect", True, title),
+    ):
+        pattern = params.get(key)
+        if not isinstance(pattern, str) or not pattern:
+            continue
+        if key == "resolution":
+            pattern = _RESOLUTION_FILTER_PATTERNS.get(
+                pattern.strip().lower(), pattern)
+        try:
+            hit = re.search(pattern, subject, re.I) is not None
+        except re.error:
+            return False
+        if hit != expected:
+            return False
+    return True
+
+
+def subscription_rules_pass(torrent, params: dict) -> bool:
+    """按订阅规则判定候选；优先复用 MP 的 TorrentHelper 完整语义。"""
+    if not params:
+        return True
+    try:
+        # 只复用已加载的 MP 实现：插件进程内该模块通常已由搜索/订阅链加载；
+        # 不在 sys.modules 时用本地等效规则，避免运行时触发宿主导入初始化。
+        module = sys.modules.get("app.application.torrent.download")
+        helper = getattr(module, "TorrentHelper", None) if module else None
+        if helper is not None:
+            if hasattr(helper, "filter_torrent_reason"):
+                return helper.filter_torrent_reason(
+                    torrent, params, log_failure=False) is None
+            return bool(helper.filter_torrent(torrent, params))
+    except Exception:
+        pass
+    return _fallback_subscription_rules_pass(torrent, params)
+
+
 # v1.10.0：通知里的画质标记（MP 通知模板的 resource_term）
 _QUALITY_RE = re.compile(r"(?i)\b(2160p|1080p|720p|576p|480p|8k|4k)\b")
 
@@ -1240,6 +1363,11 @@ def normalize_resource(raw: dict) -> dict:
         season = 1
     include = _str_list(raw.get("include"))
     exclude = _str_list(raw.get("exclude"))
+    sub_rules = raw.get("sub_rules")
+    if isinstance(sub_rules, dict):
+        sub_rules = extract_subscription_rules(sub_rules)
+    else:
+        sub_rules = {}
     enabled_raw = raw.get("enabled", True)
     enabled = enabled_raw not in (False, 0, "false", "False", "0", "no", "")
     return {
@@ -1255,6 +1383,8 @@ def normalize_resource(raw: dict) -> dict:
         # M2：include 显式清空（空=全收）须保留，仅缺省时用默认
         "include": include if "include" in raw else list(DEFAULT_INCLUDE),
         "exclude": exclude if "exclude" in raw else list(DEFAULT_EXCLUDE),
+        "resolution": normalize_resolution(raw.get("resolution")),
+        "sub_rules": sub_rules,
         "enabled": enabled,
         "sites": raw.get("sites") or None,
         "downloader": str(raw.get("downloader") or ""),
@@ -1295,6 +1425,7 @@ def migrate_legacy(managed_subs, rules_text, subs_by_id: dict) -> list[dict]:
             "include": r.get("include") if "include" in r else DEFAULT_INCLUDE,
             "exclude": r.get("exclude") if "exclude" in r else DEFAULT_EXCLUDE,
             "sites": sub.get("sites"),
+            "sub_rules": sub.get("sub_rules") or extract_subscription_rules(sub),
             "downloader": sub.get("downloader") or "",
         }))
     return resources
@@ -1312,7 +1443,7 @@ def apply_form_values(resources: list[dict], config: dict) -> list[dict]:
         if config.get(prefix + "delete") or config.get(prefix + "remove"):
             continue
         updated = dict(res)
-        for field in ("enabled", "season", "keyword",
+        for field in ("enabled", "season", "keyword", "resolution",
                       "download_dir", "library_dir"):
             if prefix + field in config:
                 updated[field] = config[prefix + field]
@@ -1505,6 +1636,9 @@ def why_none(stats: dict) -> str:
         return (f"候选 {stats['candidates']} 项，但没有与本资源相关的"
                 "（标题/副标题不含剧名或搜索词）。")
     if not stats.get("matched"):
+        if stats.get("rules_skipped"):
+            return (f"相关 {stats['related']} 项，但不符合订阅筛选规则"
+                    f"（清晰度/质量/包含排除等，跳过 {stats['rules_skipped']} 项）。")
         return (f"相关 {stats['related']} 项，但不符合关键字规则"
                 "（包含/排除关键字过滤后为 0）。")
     if stats.get("exists") and not stats.get("pending_new"):
